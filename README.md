@@ -30,7 +30,7 @@ Good Morning, ROEZ!                  Terminal : XFCE Terminal
 Requires **Python 3.8+**. Linux is the primary platform; Windows works where noted below.
 
 ```bash
-git clone https://github.com/<your-username>/roezfetch.git
+git clone https://github.com/hamz-dev69/roezfetch.git
 cd roezfetch
 pip install -r requirements.txt     # optional: psutil
 python3 main.py
@@ -52,6 +52,14 @@ python3 main.py --version
 
 Optional: run it on every new terminal by adding `python3 /path/to/roezfetch/main.py` to
 `~/.bashrc` or `~/.zshrc`.
+
+
+```bash
+sudo cp -r roezfetch /opt/roezfetch
+sudo chown -R $USER: /opt/roezfetch
+sudo chmod +x /opt/roezfetch/main.py
+sudo ln -s /opt/roezfetch/main.py /usr/local/bin/roezfetch
+```
 
 ### First-run setup
 

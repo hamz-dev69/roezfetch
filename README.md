@@ -32,10 +32,39 @@ Requires **Python 3.8+**. Linux is the primary platform; Windows works where not
 ```bash
 git clone https://github.com/hamz-dev69/roezfetch.git
 cd roezfetch
-pip install -r requirements.txt     # optional: psutil
-python3 main.py
+pip install -r requirements.txt   # optional
+chmod +x main.py
+sudo ln -sf "$PWD/main.py" /usr/local/bin/roezfetch
 ```
 
+Run it from anywhere:
+
+```bash
+roezfetch
+```
+
+> Keep the `roezfetch` folder where it is. The command points to it, so moving or deleting it breaks the command.
+
+### Show it on every new terminal
+
+```bash
+echo 'roezfetch' >> ~/.zshrc    # zsh (Kali default)
+echo 'roezfetch' >> ~/.bashrc   # bash
+```
+
+### Uninstall
+
+```bash
+sudo rm /usr/local/bin/roezfetch
+```
+
+### Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `command not found` | Re-run the `ln -sf` line from inside the `roezfetch` folder. |
+| `Permission denied` | Run `chmod +x main.py`. |
+| Command stopped working after moving the folder | Re-run the `ln -sf` line from the new location. |
 `psutil` is the only dependency and it is optional: without it ROEZFETCH falls back to
 `/proc` (Linux) or Windows system calls.
 

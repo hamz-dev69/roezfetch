@@ -30,7 +30,7 @@ Good Morning, ROEZ!        Storage  : 120.0 GiB / 476.0 GiB
 Requires **Python 3.8+**. Linux is the primary platform; Windows works where noted below.
 
 ```bash
-git clone https://github.com/<your-username>/roezfetch.git
+git clone https://github.com/hamz-dev69/roezfetch.git
 cd roezfetch
 pip install -r requirements.txt     # optional: psutil
 python3 main.py

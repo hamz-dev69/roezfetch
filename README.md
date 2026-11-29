@@ -6,19 +6,19 @@ Like Neofetch, but the logo is *your name* in ASCII art.
 ![ROEZFETCH preview](assets/preview.png)
 
 ```text
-████   ███  █████ █████    OS       : Ubuntu 22.04 LTS
-█   █ █   █ █        █     Host     : thinkpad-x390
-████  █   █ ████    █      Kernel   : Linux 6.5.0-44-generic
-█  █  █   █ █      █       Uptime   : 2 hours, 37 minutes
-█   █  ███  █████ █████    CPU      : Intel(R) Core(TM) i5-8365U (8)
-                           Memory   : 2.1 GiB / 7.7 GiB
-Good Morning, ROEZ!        Storage  : 120.0 GiB / 476.0 GiB
-                           Terminal : XFCE Terminal
+██████╗  ██████╗ ███████╗███████╗    OS       : Ubuntu 22.04 LTS
+██╔══██╗██╔═══██╗██╔════╝╚══███╔╝    Host     : thinkpad-x390
+██████╔╝██║   ██║█████╗    ███╔╝     Kernel   : Linux 6.5.0-44-generic
+██╔══██╗██║   ██║██╔══╝   ███╔╝      Uptime   : 2 hours, 37 minutes
+██║  ██║╚██████╔╝███████╗███████╗    CPU      : Intel(R) Core(TM) i5-8365U (8)
+╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚══════╝    Memory   : 2.1 GiB / 7.7 GiB
+                                     Storage  : 120.0 GiB / 476.0 GiB
+Good Morning, ROEZ!                  Terminal : XFCE Terminal
 ```
 
 ## Features
 
-- Your name or number as ASCII art (A-Z, 0-9, spaces), built from editable `.txt` glyph files.
+- Your name or numbers as shadow-style ASCII art (solid `█` letters with a `╗ ║ ╝` outline; A-Z, 0-9, spaces), built from editable `.txt` glyph files.
 - Solid colors and gradients, true-color with automatic 256-color / 16-color / no-color fallback.
 - System dashboard: OS, hostname, kernel, uptime, CPU, memory, storage, terminal.
 - Time-based greeting, or your own custom text.
@@ -30,7 +30,7 @@ Good Morning, ROEZ!        Storage  : 120.0 GiB / 476.0 GiB
 Requires **Python 3.8+**. Linux is the primary platform; Windows works where noted below.
 
 ```bash
-git clone https://github.com/hamz-dev69/roezfetch.git
+git clone https://github.com/<your-username>/roezfetch.git
 cd roezfetch
 pip install -r requirements.txt     # optional: psutil
 python3 main.py
@@ -56,12 +56,11 @@ Optional: run it on every new terminal by adding `python3 /path/to/roezfetch/mai
 ### First-run setup
 
 1. Enter your username
-2. Pick the ASCII style (`standard` / `wide`)
-3. Choose solid color or gradient
-4. Pick the colors (presets or your own)
-5. Automatic or custom greeting
-6. Pick the dashboard layout
-7. Preview, then save (`y`), use once (`n`) or start over (`r`)
+2. Choose solid color or gradient
+3. Pick the colors (presets or your own)
+4. Automatic or custom greeting
+5. Pick the dashboard layout
+6. Preview, then save (`y`), use once (`n`) or start over (`r`)
 
 ## Configuration
 
@@ -77,8 +76,7 @@ public template. Edit the file by hand or re-run `--setup`.
     "greeting": "auto",
     "show_ascii": true,
     "show_system_info": true,
-    "layout": "compact",
-    "ascii_style": "standard"
+    "layout": "compact"
 }
 ```
 
@@ -92,9 +90,9 @@ public template. Edit the file by hand or re-run `--setup`.
 | `show_ascii` | `true`, `false` | `true` |
 | `show_system_info` | `true`, `false` | `true` |
 | `layout` | `compact`, `boxed`, `stacked` | `compact` |
-| `ascii_style` | `standard`, `wide` (every column doubled) | `standard` |
 
 Invalid values never crash the program: they are reported on stderr and replaced by the default.
+The old `ascii_style` key from v1.0 is ignored if still present.
 
 ### Greeting schedule (`"greeting": "auto"`)
 
@@ -116,8 +114,11 @@ library/
 ```
 
 - One file per character; the file name is the character (`R.txt` draws `R`).
-- Draw with any characters (default `█` and spaces). Rows are padded automatically.
-- Keep all glyphs the same height so words line up (the default font is 5 x 5).
+- Draw with any characters (default `█`, box-drawing `═║╔╗╚╝` and `▄▀` for the Q tail).
+- Keep all glyphs the same height so words line up (the default font is 6 rows tall).
+- Glyph widths may differ (`I` is 3 wide, `M` is 11). Short rows are padded to the glyph width,
+  so keep trailing spaces if a glyph needs room on the right. Glyphs touch each other: the
+  `╗ ║ ╝` shadow column is what separates letters. Words are separated by 4 spaces.
 - Missing or unreadable files produce a warning and a placeholder box instead of a crash.
 - Characters without a glyph (`-`, `!`, emoji...) are skipped and reported; accents are folded
   (`É` becomes `E`); lowercase is drawn as uppercase.
@@ -180,8 +181,9 @@ roezfetch/
 |---|---|
 | No colors | Output is piped, `NO_COLOR` is set, or `TERM=dumb`. Try `FORCE_COLOR=1 python3 main.py`. |
 | Colors look banded | Terminal lacks true-color. Set `COLORTERM=truecolor` if it supports it. |
-| Squares or `#` instead of blocks | Terminal encoding is not UTF-8. Use a UTF-8 terminal font/locale. |
-| Layout is stacked | Terminal is too narrow for side-by-side. Widen it or use a shorter name. |
+| Broken or gappy letters | Use a monospace font with box-drawing support (e.g. DejaVu Sans Mono, JetBrains Mono, Nerd Fonts) and line spacing 1.0. |
+| `#`, `=`, `+` instead of blocks | Terminal encoding is not UTF-8; the ASCII fallback is used. Switch to a UTF-8 locale. |
+| Layout is stacked | Terminal is too narrow for side-by-side (about 80+ columns for a 4-letter name). Widen it or use a shorter name. |
 | `Unavailable` in a field | That value could not be read on this system; the rest still work. |
 | Warning about config | `config.json` has an invalid value. Fix it or run `python3 main.py --setup`. |
 | Start over | Delete `config.json` and run again. |

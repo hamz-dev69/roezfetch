@@ -1,18 +1,26 @@
-"""Load ASCII glyphs from the library folder and render text as an ASCII banner."""
+"""Load ASCII glyphs from the library folder and render text as an ASCII banner.
+
+Art style: solid block letters (█) with a box-drawing shadow (╗ ║ ╝ ╚ ═).
+Glyphs are 6 rows tall and touch each other (the shadow column is part of the glyph).
+"""
 
 from __future__ import annotations
 
+import sys
 import unicodedata
 from collections import Counter
 from pathlib import Path
-import sys
 
 DEFAULT_LIBRARY = Path(__file__).resolve().parent.parent / "library"
 SUBDIRS = ("letters", "numbers")
-STYLES = ("standard", "wide")
 SUPPORTED = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-DEFAULT_HEIGHT = 5
-DEFAULT_WIDTH = 5
+DEFAULT_HEIGHT = 6
+DEFAULT_WIDTH = 8
+GAP = 0          # columns between characters (the shadow already separates them)
+SPACE = 4        # columns for a space between words
+
+# Used only when the terminal encoding cannot print Unicode.
+ASCII_FALLBACK = {"█": "#", "▄": "#", "▀": "#", "═": "=", "║": "|", "╔": "+", "╗": "+", "╚": "+", "╝": "+"}
 
 
 def can_encode(text: str, stream=None) -> bool:
@@ -27,22 +35,16 @@ def can_encode(text: str, stream=None) -> bool:
 
 
 class AsciiRenderer:
-    """Renders text using one `.txt` file per character.
+    """Renders text using one `.txt` file per character."""
 
-    styles:
-        standard - glyphs exactly as stored on disk
-        wide     - every glyph column doubled (square-looking pixels)
-    """
-
-    def __init__(self, library_dir=None, style: str = "standard"):
+    def __init__(self, library_dir=None):
         self.library_dir = Path(library_dir) if library_dir else DEFAULT_LIBRARY
-        self.style = style if style in STYLES else "standard"
         self.warnings: list[str] = []   # library problems (missing files etc.)
         self.skipped: list[str] = []    # unsupported characters in last render
         self.glyphs: dict[str, list[str]] = {}
         self.height = DEFAULT_HEIGHT
         self._placeholder: list[str] = []
-        self._unicode_ok = can_encode("█")
+        self._unicode_ok = can_encode("█╗")
         self._load_library()
 
     # ------------------------------------------------------------------ loading
@@ -100,18 +102,7 @@ class AsciiRenderer:
 
     # ---------------------------------------------------------------- internals
     def _rows(self, char: str) -> list[str]:
-        rows = self.glyphs.get(char, self._placeholder)
-        if self.style == "wide":
-            rows = ["".join(c * 2 for c in r) for r in rows]
-        return rows
-
-    @property
-    def _gap(self) -> int:
-        return 2 if self.style == "wide" else 1
-
-    @property
-    def _space(self) -> int:
-        return 6 if self.style == "wide" else 3
+        return self.glyphs.get(char, self._placeholder)
 
     def _glyph_width(self, char: str) -> int:
         return len(self._rows(char)[0])
@@ -122,7 +113,7 @@ class AsciiRenderer:
         return max(self._glyph_width(c) for c in chars)
 
     def _word_width(self, chars: list[str]) -> int:
-        return sum(self._glyph_width(c) for c in chars) + self._gap * (len(chars) - 1)
+        return sum(self._glyph_width(c) for c in chars) + GAP * (len(chars) - 1)
 
     def _resolve(self, ch: str) -> list[str]:
         """Map an input character to library characters ([] if unsupported)."""
@@ -151,16 +142,14 @@ class AsciiRenderer:
     def _render_line(self, words: list[list[str]]) -> list[str]:
         rows = []
         for r in range(self.height):
-            parts = []
-            for word in words:
-                parts.append((" " * self._gap).join(self._rows(c)[r] for c in word))
-            rows.append((" " * self._space).join(parts).rstrip())
+            parts = ["".join(self._rows(c)[r] for c in word) for word in words]
+            rows.append((" " * SPACE).join(parts).rstrip())
         return rows
 
     def _safe(self, line: str) -> str:
         if self._unicode_ok:
             return line
-        return "".join(c if c.isascii() else "#" for c in line)
+        return "".join(c if c.isascii() else ASCII_FALLBACK.get(c, "#") for c in line)
 
     # ------------------------------------------------------------------- public
     def render(self, text: str, max_width: int | None = None) -> list[str]:
@@ -188,12 +177,12 @@ class AsciiRenderer:
         cur_w = 0
         for chunk in chunks:
             w = self._word_width(chunk)
-            if cur and cur_w + self._space + w > limit:
+            if cur and cur_w + SPACE + w > limit:
                 lines.append(cur)
                 cur, cur_w = [chunk], w
             elif cur:
                 cur.append(chunk)
-                cur_w += self._space + w
+                cur_w += SPACE + w
             else:
                 cur, cur_w = [chunk], w
         if cur:

@@ -37,33 +37,40 @@ class AsciiTests(unittest.TestCase):
         self.assertEqual(self.r.warnings, [])
         for ch in ascii_renderer.SUPPORTED:
             self.assertIn(ch, self.r.glyphs, ch)
-        sizes = {(len(rows), len(rows[0])) for rows in self.r.glyphs.values()}
-        self.assertEqual(sizes, {(5, 5)})
+        self.assertEqual({len(rows) for rows in self.r.glyphs.values()}, {6})
+        for ch, rows in self.r.glyphs.items():  # every row of a glyph has the same width
+            self.assertEqual(len({len(x) for x in rows}), 1, ch)
         self.assertEqual(len(list((LIB / "letters").glob("*.txt"))), 26)
         self.assertEqual(len(list((LIB / "numbers").glob("*.txt"))), 10)
 
+    def w(self, text):
+        return sum(len(self.r.glyphs[c][0]) for c in text)
+
     def test_single_character(self):
         out = self.r.render("A")
-        self.assertEqual(len(out), 5)
-        self.assertEqual(max(len(x) for x in out), 5)
+        self.assertEqual(len(out), 6)
+        self.assertEqual(max(len(x) for x in out), self.w("A"))
+        self.assertEqual(out[0].strip(), "█████╗")
 
     def test_multiple_characters(self):
         out = self.r.render("ROEZ")
-        self.assertEqual(len(out), 5)
-        self.assertEqual(max(len(x) for x in out), 4 * 5 + 3)
+        self.assertEqual(len(out), 6)
+        self.assertEqual(max(len(x) for x in out), self.w("ROEZ"))
 
     def test_lowercase_matches_uppercase(self):
         self.assertEqual(self.r.render("roez"), self.r.render("ROEZ"))
 
     def test_spaces_between_words(self):
         out = self.r.render("AB CD")
-        self.assertEqual(max(len(x) for x in out), 2 * 5 + 1 + 3 + 2 * 5 + 1)
+        self.assertEqual(max(len(x) for x in out), self.w("AB") + 4 + self.w("CD"))
         self.assertEqual(self.r.render("A   B"), self.r.render("A B"))
 
     def test_numbers(self):
         out = self.r.render("2026")
-        self.assertEqual(len(out), 5)
-        self.assertEqual(max(len(x) for x in out), 23)
+        self.assertEqual(len(out), 6)
+        self.assertEqual(max(len(x) for x in out), self.w("2026"))
+        for d in "0123456789":
+            self.assertEqual(len(self.r.render(d)), 6, d)
 
     def test_unsupported_characters_skipped(self):
         out = self.r.render("A-B!")
@@ -77,13 +84,9 @@ class AsciiTests(unittest.TestCase):
         self.assertEqual(self.r.render(""), [])
         self.assertEqual(self.r.render("---"), [])
 
-    def test_wide_style_doubles_width(self):
-        wide = ascii_renderer.AsciiRenderer(style="wide").render("A")
-        self.assertEqual(max(len(x) for x in wide), 10)
-
     def test_wrapping(self):
         out = self.r.render("ROEZ", max_width=12)
-        self.assertGreater(len(out), 5)
+        self.assertGreater(len(out), 6)
         self.assertLessEqual(max(len(x) for x in out), 12)
 
     def test_missing_glyph_file(self):
@@ -94,12 +97,12 @@ class AsciiTests(unittest.TestCase):
             r = ascii_renderer.AsciiRenderer(lib)
             self.assertTrue(any("Q" in w for w in r.warnings))
             out = r.render("AQ")
-            self.assertEqual(len(out), 5)  # placeholder box, no crash
+            self.assertEqual(len(out), 6)  # placeholder box, no crash
 
     def test_missing_library(self):
         r = ascii_renderer.AsciiRenderer("/nonexistent/path")
         self.assertTrue(r.warnings)
-        self.assertEqual(len(r.render("AB")), 5)
+        self.assertEqual(len(r.render("AB")), 6)
 
 
 class ColorTests(unittest.TestCase):
@@ -213,10 +216,15 @@ class ConfigTests(unittest.TestCase):
 
     def test_invalid_values(self):
         raw = {"username": "", "color_mode": "rainbow", "solid_color": "nope", "gradient_colors": ["red"],
-               "greeting": 5, "show_ascii": "yes", "layout": "huge", "ascii_style": 1, "extra": 1}
+               "greeting": 5, "show_ascii": "yes", "layout": "huge", "extra": 1}
         cfg, warn = config_manager.validate(raw, color_engine.is_valid_color)
         self.assertEqual(cfg, config_manager.default_config())
         self.assertGreaterEqual(len(warn), 8)
+
+    def test_legacy_ascii_style_ignored_silently(self):
+        cfg, warn = config_manager.validate({"ascii_style": "wide"})
+        self.assertEqual(warn, [])
+        self.assertNotIn("ascii_style", cfg)
 
     def test_non_object_root(self):
         cfg, warn = config_manager.validate([1, 2])
@@ -276,13 +284,13 @@ class DashboardTests(unittest.TestCase):
         lines, notes = main.build_dashboard(self.cfg(), 100, "none", FAKE_INFO, datetime(2026, 1, 1, 8))
         self.assertEqual(notes, [])
         self.assertIn("OS       : Test Linux 1.0", lines[0])
-        self.assertTrue(lines[0].startswith("████"))
+        self.assertTrue(lines[0].startswith("██████╗"))
         self.assertTrue(any(l.startswith("Good Morning, ROEZ!") for l in lines))
         self.assertLess(len(lines), 12)
 
     def test_stacked_layout(self):
         lines, _ = main.build_dashboard(self.cfg(layout="stacked"), 100, "none", FAKE_INFO)
-        self.assertTrue(lines[0].startswith("████"))
+        self.assertTrue(lines[0].startswith("██████╗"))
         self.assertNotIn("OS ", lines[0])
         self.assertEqual(lines[-1].split(":")[0].strip(), "Terminal")
 
@@ -292,23 +300,23 @@ class DashboardTests(unittest.TestCase):
 
     def test_narrow_terminal_stacks(self):
         lines, _ = main.build_dashboard(self.cfg(), 40, "none", FAKE_INFO)
-        self.assertTrue(lines[0].startswith("████"))
+        self.assertTrue(lines[0].startswith("██████╗"))
         self.assertNotIn("OS", lines[0])
         self.assertLessEqual(max(len(l) for l in lines), 40)
 
-    def test_wide_style_falls_back_when_cramped(self):
-        lines, _ = main.build_dashboard(self.cfg(ascii_style="wide"), 80, "none", FAKE_INFO)
+    def test_80_columns_stays_side_by_side(self):
+        lines, _ = main.build_dashboard(self.cfg(), 80, "none", FAKE_INFO)
+        self.assertIn("OS       :", lines[0])
         self.assertLessEqual(max(len(l) for l in lines), 80)
 
     def test_any_width_never_crashes_and_fits(self):
         for layout in config_manager.LAYOUTS:
-            for style in config_manager.ASCII_STYLES:
-                for cols in (1, 3, 5, 8, 12, 16, 20, 30, 40, 60, 80, 120, 200, 0, -5):
-                    lines, _ = main.build_dashboard(self.cfg(layout=layout, ascii_style=style, username="ROEZ 2026"),
-                                                    cols, "none", FAKE_INFO)
-                    self.assertTrue(lines)
-                    if cols >= 24:
-                        self.assertLessEqual(max(len(l) for l in lines), cols, (layout, style, cols))
+            for cols in (1, 3, 5, 8, 12, 16, 20, 30, 40, 60, 80, 120, 200, 0, -5):
+                lines, _ = main.build_dashboard(self.cfg(layout=layout, username="ROEZ 2026"),
+                                                cols, "none", FAKE_INFO)
+                self.assertTrue(lines)
+                if cols >= 24:
+                    self.assertLessEqual(max(len(l) for l in lines), cols, (layout, cols))
 
     def test_visible_width_with_color(self):
         lines, _ = main.build_dashboard(self.cfg(layout="boxed"), 60, "truecolor", FAKE_INFO)

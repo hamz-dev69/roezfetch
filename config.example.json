@@ -6,6 +6,5 @@
     "greeting": "auto",
     "show_ascii": true,
     "show_system_info": true,
-    "layout": "compact",
-    "ascii_style": "standard"
+    "layout": "compact"
 }

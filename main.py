@@ -97,50 +97,31 @@ def build_dashboard(cfg, cols, support, info=None, now=None):
     max_val = max((len(v) for _, v in info), default=0)
     extra = 4 if boxed else 0
 
-    styles = [cfg["ascii_style"]] + (["standard"] if cfg["ascii_style"] == "wide" else [])
-    renderers, banners = {}, {}
+    banner = []
+    if cfg["show_ascii"]:
+        renderer = ascii_renderer.AsciiRenderer()
+        if cols < renderer.min_width():
+            banner = [cfg["username"].upper()[:cols]]
+        else:
+            banner = renderer.render(cfg["username"], max_width=cols)
+        notes += renderer.warnings
+        if renderer.skipped:
+            notes.append("Skipped unsupported characters in username: " + " ".join(renderer.skipped))
 
-    def banner_for(style):
-        if style not in banners:
-            if not cfg["show_ascii"]:
-                banners[style] = []
-            else:
-                r = ascii_renderer.AsciiRenderer(style=style)
-                renderers[style] = r
-                if cols < r.min_width():
-                    banners[style] = [cfg["username"].upper()[:cols]]
-                else:
-                    banners[style] = r.render(cfg["username"], max_width=cols)
-                for w in r.warnings:
-                    if w not in notes:
-                        notes.append(w)
-                if r.skipped:
-                    msg = "Skipped unsupported characters in username: " + " ".join(r.skipped)
-                    if msg not in notes:
-                        notes.append(msg)
-        return banners[style]
+    left = color_engine.colorize_lines(banner, scheme, support)
+    if banner:
+        left.append("")
+    left += color_engine.colorize_lines([greet], scheme, support)
+    left_w = max([len(x) for x in banner] + [len(greet)])
 
-    def left_block(style):
-        banner = banner_for(style)
-        left = color_engine.colorize_lines(banner, scheme, support)
-        if banner:
-            left.append("")
-        left += color_engine.colorize_lines([greet], scheme, support)
-        width = max([len(x) for x in banner] + [len(greet)])
-        return left, width
-
-    # 1) side by side, preferring the configured style
+    # 1) side by side when the terminal is wide enough
     if info and layout != "stacked":
-        for style in styles:
-            left, left_w = left_block(style)
-            avail = cols - left_w - GAP - extra - label_w - 3
-            if avail >= min(MIN_VALUE, max_val):
-                right, _ = info_block(info, max(avail, 1), scheme, support, boxed)
-                return hstack(left, left_w, right), notes
+        avail = cols - left_w - GAP - extra - label_w - 3
+        if avail >= min(MIN_VALUE, max_val):
+            right, _ = info_block(info, max(avail, 1), scheme, support, boxed)
+            return hstack(left, left_w, right), notes
 
-    # 2) stacked: pick the style that needs the fewest banner rows
-    chosen = min(styles, key=lambda s: len(banner_for(s)))  # fewest rows; ties keep configured style
-    left, _ = left_block(chosen)
+    # 2) stacked
     lines = list(left)
     if info:
         right, _ = info_block(info, max(cols - label_w - 3 - extra, 1), scheme, support, boxed)
@@ -184,39 +165,26 @@ def run_setup(current, support, cols):
 
         # 1. username
         while True:
-            name = ask("1/7 Username (shown as ASCII art)", cfg["username"])
+            name = ask("1/6 Username (shown as ASCII art)", cfg["username"])
             if len(name) <= config_manager.MAX_USERNAME:
                 cfg["username"] = name or cfg["username"]
                 break
             print(f"  Max {config_manager.MAX_USERNAME} characters.")
 
-        # 2. ascii style
-        print("\n2/7 ASCII identity style")
-        plain = color_engine.build_scheme("solid", "cyan")
-        for style in ascii_renderer.STYLES:
-            r = ascii_renderer.AsciiRenderer(style=style)
-            art = r.render(cfg["username"], max_width=max(cols - 6, r.min_width()))
-            print(f"  [{style}]")
-            for line in color_engine.colorize_lines(art, plain, support):
-                print("    " + line)
-        cfg["ascii_style"] = ascii_renderer.STYLES[
-            choose("", [s.capitalize() for s in ascii_renderer.STYLES],
-                   ascii_renderer.STYLES.index(cfg["ascii_style"]) + 1)]
-
-        # 3. mode
+        # 2. mode
         print()
-        mode = choose("3/7 Color mode", ["Solid color", "Gradient"],
+        mode = choose("2/6 Color mode", ["Solid color", "Gradient"],
                       2 if cfg["color_mode"] == "gradient" else 1)
         cfg["color_mode"] = ("solid", "gradient")[mode]
 
-        # 4. colors
+        # 3. colors
         print()
         if mode == 0:
             labels = [color_engine.paint(c.capitalize(), color_engine.NAMED[c], support)
                       for c in color_engine.SOLID_COLORS]
             default = (color_engine.SOLID_COLORS.index(cfg["solid_color"]) + 1
                        if cfg["solid_color"] in color_engine.SOLID_COLORS else 4)
-            cfg["solid_color"] = color_engine.SOLID_COLORS[choose("4/7 Solid color", labels, default)]
+            cfg["solid_color"] = color_engine.SOLID_COLORS[choose("3/6 Solid color", labels, default)]
         else:
             names = list(color_engine.GRADIENT_PRESETS)
             labels = []
@@ -224,7 +192,7 @@ def run_setup(current, support, cols):
                 sc = color_engine.build_scheme("gradient", gradient=color_engine.GRADIENT_PRESETS[n])
                 labels.append(color_engine.colorize_lines([n], sc, support)[0])
             labels.append("Custom (your own colors)")
-            idx = choose("4/7 Gradient", labels, 1)
+            idx = choose("3/6 Gradient", labels, 1)
             if idx < len(names):
                 cfg["gradient_colors"] = list(color_engine.GRADIENT_PRESETS[names[idx]])
             else:
@@ -239,9 +207,9 @@ def run_setup(current, support, cols):
                     print("  Invalid: " + (", ".join(bad) if bad else "need at least 2 colors")
                           + ". Known names: " + ", ".join(color_engine.NAMED))
 
-        # 5. greeting
+        # 4. greeting
         print()
-        g = choose("5/7 Greeting", ["Automatic (time-based)", "Custom text"],
+        g = choose("4/6 Greeting", ["Automatic (time-based)", "Custom text"],
                    1 if cfg["greeting"].lower() == "auto" else 2)
         if g == 0:
             cfg["greeting"] = "auto"
@@ -249,14 +217,14 @@ def run_setup(current, support, cols):
             default = "Welcome back, {username}!" if cfg["greeting"].lower() == "auto" else cfg["greeting"]
             cfg["greeting"] = ask("  Greeting ({username} and {greeting} are replaced)", default)
 
-        # 6. layout
+        # 5. layout
         print()
         layouts = config_manager.LAYOUTS
         opts = [f"{n:<8} - {LAYOUT_HELP[n]}" for n in layouts]
-        cfg["layout"] = layouts[choose("6/7 Dashboard layout", opts, layouts.index(cfg["layout"]) + 1)]
+        cfg["layout"] = layouts[choose("5/6 Dashboard layout", opts, layouts.index(cfg["layout"]) + 1)]
 
-        # 7. preview + save
-        print("\n7/7 Preview\n")
+        # 6. preview + save
+        print("\n6/6 Preview\n")
         lines, _ = build_dashboard(cfg, cols, support)
         print("\n".join(lines) + "\n")
         answer = ask("Save this configuration? [y]es / [n]o (use once) / [r]estart", "y").lower()

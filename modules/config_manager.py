@@ -14,7 +14,7 @@ EXAMPLE_PATH = ROOT / "config.example.json"
 
 COLOR_MODES = ("solid", "gradient")
 LAYOUTS = ("compact", "boxed", "stacked")
-ASCII_STYLES = ("standard", "wide")
+LEGACY_KEYS = ("ascii_style",)   # removed settings: ignored silently
 MAX_USERNAME = 24
 
 
@@ -35,7 +35,6 @@ def default_config() -> dict:
         "show_ascii": True,
         "show_system_info": True,
         "layout": "compact",
-        "ascii_style": "standard",
     }
 
 
@@ -53,7 +52,7 @@ def validate(raw, color_check: Optional[Callable[[str], bool]] = None) -> tuple[
     ok_color = color_check or (lambda v: isinstance(v, str) and bool(v.strip()))
 
     for key in raw:
-        if key not in cfg:
+        if key not in cfg and key not in LEGACY_KEYS:
             warnings.append(f"Unknown setting '{key}' ignored.")
 
     def choice(key, allowed):
@@ -84,7 +83,6 @@ def validate(raw, color_check: Optional[Callable[[str], bool]] = None) -> tuple[
 
     choice("color_mode", COLOR_MODES)
     choice("layout", LAYOUTS)
-    choice("ascii_style", ASCII_STYLES)
     boolean("show_ascii")
     boolean("show_system_info")
 

@@ -1,0 +1,1884 @@
+#!/usr/bin/env bash
+# ROEZFETCH - personalized terminal identity & system dashboard (pure bash)
+# Requires bash 4.4+ on Linux (WSL included). https://github.com/hamz-dev69/roezfetch
+
+if [ -z "${BASH_VERSION:-}" ]; then
+    echo "roezfetch: this script must be run with bash" >&2
+    exit 1
+fi
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+    printf 'roezfetch: bash 4.4 or newer is required (this is bash %s)\n' "$BASH_VERSION" >&2
+    return 1 2>/dev/null || exit 1
+fi
+
+ROEZ_VERSION="1.0.0"
+MAX_USERNAME=24
+LAYOUTS=(compact boxed stacked)
+LAYOUT_HELP=("ASCII + info side by side" "side by side, info inside a box" "everything in one vertical column")
+COLOR_MODES=(solid gradient)
+GAP=4            # columns between the ASCII block and the info block
+MIN_VALUE=18     # narrowest useful info value width before the layout stacks
+SPACE_W=4        # columns between words in the ASCII banner
+SUPPORTED_CHARS=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
+
+# ============================================================ small helpers
+# Helpers return their result in REPLY (or a named global) so that no
+# subshell is needed on the hot path.
+
+trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; s=${s%"${s##*[![:space:]]}"}; REPLY=$s; }
+rtrim() { local s=$1; REPLY=${s%"${s##*[![:space:]]}"}; }
+spaces() { if (( $1 > 0 )); then printf -v REPLY '%*s' "$1" ''; else REPLY=''; fi; }
+rep() { if (( $2 > 0 )); then printf -v REPLY '%*s' "$2" ''; REPLY=${REPLY// /"$1"}; else REPLY=''; fi; }
+
+# div_round_even NUM DEN : NUM/DEN rounded to nearest, ties to even (banker's rounding)
+div_round_even() {
+    local n=$1 d=$2 q r
+    q=$(( n / d )); r=$(( n % d ))
+    if (( 2 * r > d )) || (( 2 * r == d && q % 2 == 1 )); then q=$(( q + 1 )); fi
+    REPLY=$q
+}
+
+# ============================================================ locale / unicode
+locale_is_utf8() {
+    local v=$1 charset
+    [[ -z $v ]] && return 0
+    if [[ $v == *.* ]]; then
+        charset=${v#*.}; charset=${charset%%@*}; charset=${charset,,}
+        [[ $charset == utf-8 || $charset == utf8 ]]
+        return
+    fi
+    return 0
+}
+
+# true unless the locale explicitly names a non-UTF-8 charset (e.g. en_US.ISO-8859-1)
+terminal_supports_unicode() {
+    local key v
+    for key in LC_ALL LC_CTYPE LANG; do
+        v=${!key-}
+        if [[ -n $v ]]; then locale_is_utf8 "$v"; return; fi
+    done
+    return 0
+}
+
+# bash must count characters (not bytes) for the layout maths to be right
+ensure_utf8_ctype() {
+    local t='█╗' loc
+    if (( ${#t} == 2 )); then return 0; fi
+    for loc in C.UTF-8 C.utf8 en_US.UTF-8 en_US.utf8; do
+        if ( LC_ALL=$loc; t='█╗'; (( ${#t} == 2 )) ) 2>/dev/null; then
+            LC_ALL=$loc
+            return 0
+        fi
+    done
+    return 1
+}
+
+# sets ENV_UNICODE to 1 (block/box characters) or 0 (plain ASCII fallback)
+detect_unicode() {
+    if terminal_supports_unicode && ensure_utf8_ctype; then ENV_UNICODE=1; else ENV_UNICODE=0; fi
+}
+
+# ============================================================ color engine
+declare -gA NAMED=(
+    [red]="255 85 85" [green]="80 250 123" [blue]="90 150 255" [cyan]="80 220 240"
+    [magenta]="230 90 230" [yellow]="250 220 80" [white]="240 240 240"
+    [purple]="160 100 255" [pink]="255 110 180" [orange]="255 150 50"
+)
+NAMED_ORDER=(red green blue cyan magenta yellow white purple pink orange)
+SOLID_COLORS=(red green blue cyan magenta yellow white)
+GRADIENT_PRESET_NAMES=("Purple to Pink" "Blue to Cyan" "Red to Orange" "Green to Cyan")
+GRADIENT_PRESET_STOPS=("purple pink" "blue cyan" "red orange" "green cyan")
+
+# xterm-style 16 colours; black, dark blue and bright black are skipped when quantising
+ANS_R=(0 205 0 205 0 205 0 229 127 255 0 255 92 255 0 255)
+ANS_G=(0 0 205 205 0 0 205 229 127 0 255 255 92 0 255 255)
+ANS_B=(0 0 0 0 238 205 205 229 127 0 0 0 255 255 255 255)
+
+# LIN[v] = ((v/255 + 0.055) / 1.055) ^ 2.4 * 1e6   (sRGB -> linear, scaled; used for contrast)
+LIN=(
+    0 304 607 911 1214 1518 1821 2125 2428 2732 3035 3347
+    3677 4025 4391 4777 5182 5605 6049 6512 6995 7499 8023 8568
+    9134 9721 10330 10960 11612 12286 12983 13702 14444 15209 15996 16807
+    17642 18500 19382 20289 21219 22174 23153 24158 25187 26241 27321 28426
+    29557 30713 31896 33105 34340 35601 36889 38204 39546 40915 42311 43735
+    45186 46665 48172 49707 51269 52861 54480 56128 57805 59511 61246 63010
+    64803 66626 68478 70360 72272 74214 76185 78187 80220 82283 84376 86500
+    88656 90842 93059 95307 97587 99899 102242 104616 107023 109462 111932 114435
+    116971 119538 122139 124772 127438 130136 132868 135633 138432 141263 144128 147027
+    149960 152926 155926 158961 162029 165132 168269 171441 174647 177888 181164 184475
+    187821 191202 194618 198069 201556 205079 208637 212231 215861 219526 223228 226966
+    230740 234551 238398 242281 246201 250158 254152 258183 262251 266356 270498 274677
+    278894 283149 287441 291771 296138 300544 304987 309469 313989 318547 323143 327778
+    332452 337164 341914 346704 351533 356400 361307 366253 371238 376262 381326 386429
+    391572 396755 401978 407240 412543 417885 423268 428690 434154 439657 445201 450786
+    456411 462077 467784 473531 479320 485150 491021 496933 502886 508881 514918 520996
+    527115 533276 539479 545724 552011 558340 564712 571125 577580 584078 590619 597202
+    603827 610496 617207 623960 630757 637597 644480 651406 658375 665387 672443 679542
+    686685 693872 701102 708376 715694 723055 730461 737910 745404 752942 760525 768151
+    775822 783538 791298 799103 806952 814847 822786 830770 838799 846873 854993 863157
+    871367 879622 887923 896269 904661 913099 921582 930111 938686 947307 955973 964686
+    973445 982251 991102 1000000
+)
+
+# parse_color VALUE : name or hex (#rrggbb, #rgb, rrggbb) -> PC_R PC_G PC_B, status 1 if invalid
+parse_color() {
+    local v h n
+    trim "$1"; v=${REPLY,,}
+    for n in "${NAMED_ORDER[@]}"; do
+        if [[ $v == "$n" ]]; then read -r PC_R PC_G PC_B <<<"${NAMED[$n]}"; return 0; fi
+    done
+    h=$v
+    while [[ $h == '#'* ]]; do h=${h#'#'}; done
+    if [[ $h =~ ^[[:xdigit:]]{3}$ ]]; then
+        h=${h:0:1}${h:0:1}${h:1:1}${h:1:1}${h:2:1}${h:2:1}
+    fi
+    if [[ $h =~ ^[[:xdigit:]]{6}$ ]]; then
+        PC_R=$(( 16#${h:0:2} )); PC_G=$(( 16#${h:2:2} )); PC_B=$(( 16#${h:4:2} ))
+        return 0
+    fi
+    return 1
+}
+
+is_valid_color() { parse_color "$1"; }
+
+# ensure_contrast R G B : lighten colours that are hard to read on a dark background -> EC_R EC_G EC_B
+ensure_contrast() {
+    local r=$1 g=$2 b=$3 i
+    for (( i = 0; i < 20; i++ )); do
+        if (( 2126 * LIN[r] + 7152 * LIN[g] + 722 * LIN[b] >= 2000000000 )); then break; fi
+        div_round_even $(( 85 * r + 3825 )) 100; r=$REPLY
+        div_round_even $(( 85 * g + 3825 )) 100; g=$REPLY
+        div_round_even $(( 85 * b + 3825 )) 100; b=$REPLY
+    done
+    EC_R=$r; EC_G=$g; EC_B=$b
+}
+
+# detect_support_with IS_TTY(0|1) : sets COLOR_SUPPORT to truecolor | 256 | 16 | none
+detect_support_with() {
+    local is_tty=$1 term colorterm forced=0
+    COLOR_SUPPORT=none
+    [[ -n ${NO_COLOR-} ]] && return 0
+    [[ -n ${FORCE_COLOR-} ]] && forced=1
+    if (( ! is_tty && ! forced )); then return 0; fi
+    term=${TERM-}; term=${term,,}
+    [[ $term == dumb ]] && return 0
+    colorterm=${COLORTERM-}; colorterm=${colorterm,,}
+    if [[ $colorterm == truecolor || $colorterm == 24bit ]]; then COLOR_SUPPORT=truecolor; return 0; fi
+    if [[ -n ${WT_SESSION-} || ${TERM_PROGRAM-} == iTerm.app || ${TERM_PROGRAM-} == vscode \
+          || ${TERM_PROGRAM-} == WezTerm || ${TERM_PROGRAM-} == ghostty ]]; then
+        COLOR_SUPPORT=truecolor; return 0
+    fi
+    if [[ $term == *256color* ]]; then COLOR_SUPPORT=256; return 0; fi
+    if [[ $term == *direct* ]]; then COLOR_SUPPORT=truecolor; return 0; fi
+    if [[ -n $term ]]; then COLOR_SUPPORT=16; return 0; fi
+    if (( forced )); then COLOR_SUPPORT=16; fi
+    return 0
+}
+
+# rgb_to_256 R G B -> REPLY
+rgb_to_256() {
+    local r=$1 g=$2 b=$3 qr qg qb
+    if (( r == g && g == b )); then
+        if (( r < 8 )); then REPLY=16; return; fi
+        if (( r > 248 )); then REPLY=231; return; fi
+        div_round_even $(( (r - 8) * 24 )) 247
+        REPLY=$(( 232 + REPLY ))
+        return
+    fi
+    div_round_even $(( r * 5 )) 255; qr=$REPLY
+    div_round_even $(( g * 5 )) 255; qg=$REPLY
+    div_round_even $(( b * 5 )) 255; qb=$REPLY
+    REPLY=$(( 16 + 36 * qr + 6 * qg + qb ))
+}
+
+# rgb_to_16 R G B -> REPLY (SGR foreground code 30-37 / 90-97)
+rgb_to_16() {
+    local r=$1 g=$2 b=$3 i best=1 best_d=999999999 d dr dg db
+    for (( i = 1; i < 16; i++ )); do
+        if (( i == 4 || i == 8 )); then continue; fi
+        dr=$(( r - ANS_R[i] )); dg=$(( g - ANS_G[i] )); db=$(( b - ANS_B[i] ))
+        d=$(( dr * dr + dg * dg + db * db ))
+        if (( d < best_d )); then best_d=$d; best=$i; fi
+    done
+    if (( best < 8 )); then REPLY=$(( 30 + best )); else REPLY=$(( 90 + best - 8 )); fi
+}
+
+# sgr R G B : SGR parameters for the active ENV_SUPPORT -> REPLY ('' when colour is off)
+sgr() {
+    case $ENV_SUPPORT in
+        truecolor) REPLY="38;2;$1;$2;$3";;
+        256) rgb_to_256 "$1" "$2" "$3"; REPLY="38;5;$REPLY";;
+        16) rgb_to_16 "$1" "$2" "$3";;
+        *) REPLY='';;
+    esac
+}
+
+# build_scheme MODE SOLID [GRADIENT_COLOR...] : one stop = solid, two or more = gradient
+build_scheme() {
+    local mode=$1 solid=$2 c
+    shift 2
+    SCH_R=(); SCH_G=(); SCH_B=()
+    if [[ $mode == gradient ]]; then
+        for c in "$@"; do
+            if parse_color "$c"; then
+                ensure_contrast "$PC_R" "$PC_G" "$PC_B"
+                SCH_R+=("$EC_R"); SCH_G+=("$EC_G"); SCH_B+=("$EC_B")
+            fi
+        done
+        if (( ${#SCH_R[@]} >= 2 )); then return 0; fi
+        SCH_R=(); SCH_G=(); SCH_B=()
+    fi
+    if ! parse_color "$solid"; then PC_R=80; PC_G=220; PC_B=240; fi
+    ensure_contrast "$PC_R" "$PC_G" "$PC_B"
+    SCH_R=("$EC_R"); SCH_G=("$EC_G"); SCH_B=("$EC_B")
+}
+
+# scheme_at X WIDTH : colour of column X in a block WIDTH wide -> SA_R SA_G SA_B
+scheme_at() {
+    local x=$1 w=$2 n=${#SCH_R[@]} den num i rem
+    if (( n == 1 )); then SA_R=${SCH_R[0]}; SA_G=${SCH_G[0]}; SA_B=${SCH_B[0]}; return; fi
+    if (( w > 1 )); then den=$(( w - 1 )); num=$(( x * (n - 1) )); else den=1; num=0; fi
+    i=$(( num / den ))
+    if (( i > n - 2 )); then i=$(( n - 2 )); fi
+    rem=$(( num - i * den ))
+    div_round_even $(( SCH_R[i] * (den - rem) + SCH_R[i + 1] * rem )) "$den"; SA_R=$REPLY
+    div_round_even $(( SCH_G[i] * (den - rem) + SCH_G[i + 1] * rem )) "$den"; SA_G=$REPLY
+    div_round_even $(( SCH_B[i] * (den - rem) + SCH_B[i + 1] * rem )) "$den"; SA_B=$REPLY
+}
+
+# paint TEXT R G B BOLD(0|1) -> REPLY
+paint() {
+    local text=$1 code
+    sgr "$2" "$3" "$4"; code=$REPLY
+    if [[ -z $code ]]; then REPLY=$text; return; fi
+    if (( $5 )); then code="1;$code"; fi
+    REPLY=$'\e['"$code"m"$text"$'\e[0m'
+}
+
+# dim TEXT -> REPLY
+dim() {
+    if [[ $ENV_SUPPORT == none ]]; then REPLY=$1; else REPLY=$'\e[2m'"$1"$'\e[0m'; fi
+}
+
+# colorize_array OUT_NAME IN_NAME : colour a block of lines; gradients run left to right
+colorize_array() {
+    local -n _co=$1 _ci=$2
+    local line x ch code cur buf width=0
+    _co=()
+    if [[ $ENV_SUPPORT == none ]] || (( ${#_ci[@]} == 0 )); then
+        _co=("${_ci[@]}")
+        return 0
+    fi
+    for line in "${_ci[@]}"; do
+        if (( ${#line} > width )); then width=${#line}; fi
+    done
+    for line in "${_ci[@]}"; do
+        buf=''; cur=''
+        for (( x = 0; x < ${#line}; x++ )); do
+            ch=${line:x:1}
+            if [[ $ch == ' ' ]]; then buf+=' '; continue; fi
+            scheme_at "$x" "$width"
+            sgr "$SA_R" "$SA_G" "$SA_B"; code=$REPLY
+            if [[ $code != "$cur" ]]; then buf+=$'\e['"$code"m; cur=$code; fi
+            buf+=$ch
+        done
+        if [[ -n $cur ]]; then buf+=$'\e[0m'; fi
+        _co+=("$buf")
+    done
+}
+
+# ============================================================ ascii renderer
+# Art style: solid block letters with a box-drawing shadow. Glyphs are 6 rows tall
+# and touch each other (the shadow column is part of the glyph). The glyphs below are
+# built in; files with the same names in <config dir>/library/letters|numbers
+# override them at runtime (see library/ in the repository for editable copies).
+
+declare -gA GLY_ROW=() GLY_W=()
+declare -ga ASCII_WARN=() ASCII_SKIPPED=() ASCII_OUT=() ASCII_PH=() SPLIT=()
+ASCII_HEIGHT=6
+ASCII_PH_W=8
+ASCII_MIN_W=8
+ASCII_KEY=''
+
+# letters folded onto their base letter (accents are dropped)
+FOLD_BASE=(A C D E G H I J K L N O R S T U W Y Z)
+FOLD_SETS=(
+    "ÀÁÂÃÄÅĀĂĄàáâãäåāăą" "ÇĆĈĊČçćĉċč" "ĎĐďđ" "ÈÉÊËĒĔĖĘĚèéêëēĕėęě" "ĜĞĠĢĝğġģ" "ĤĦĥħ"
+    "ÌÍÎÏĨĪĬĮİìíîïĩīĭįı" "Ĵĵ" "Ķķ" "ĹĻĽĿŁĺļľŀł" "ÑŃŅŇñńņň" "ÒÓÔÕÖØŌŎŐòóôõöøōŏő"
+    "ŔŖŘŕŗř" "ŚŜŞŠśŝşšſ" "ŢŤŦţťŧ" "ÙÚÛÜŨŪŬŮŰŲùúûüũūŭůűų" "Ŵŵ" "ÝŶŸýŷÿ" "ŹŻŽźżž"
+)
+
+IFS= read -r -d '' ROEZ_GLYPH_DATA <<'ROEZ_GLYPHS_END'
+@A
+ █████╗ 
+██╔══██╗
+███████║
+██╔══██║
+██║  ██║
+╚═╝  ╚═╝
+@B
+██████╗ 
+██╔══██╗
+██████╔╝
+██╔══██╗
+██████╔╝
+╚═════╝ 
+@C
+ ██████╗
+██╔════╝
+██║     
+██║     
+╚██████╗
+ ╚═════╝
+@D
+██████╗ 
+██╔══██╗
+██║  ██║
+██║  ██║
+██████╔╝
+╚═════╝ 
+@E
+███████╗
+██╔════╝
+█████╗  
+██╔══╝  
+███████╗
+╚══════╝
+@F
+███████╗
+██╔════╝
+█████╗  
+██╔══╝  
+██║     
+╚═╝     
+@G
+ ██████╗ 
+██╔════╝ 
+██║  ███╗
+██║   ██║
+╚██████╔╝
+ ╚═════╝ 
+@H
+██╗  ██╗
+██║  ██║
+███████║
+██╔══██║
+██║  ██║
+╚═╝  ╚═╝
+@I
+██╗
+██║
+██║
+██║
+██║
+╚═╝
+@J
+     ██╗
+     ██║
+     ██║
+██   ██║
+╚█████╔╝
+ ╚════╝ 
+@K
+██╗  ██╗
+██║ ██╔╝
+█████╔╝ 
+██╔═██╗ 
+██║  ██╗
+╚═╝  ╚═╝
+@L
+██╗     
+██║     
+██║     
+██║     
+███████╗
+╚══════╝
+@M
+███╗   ███╗
+████╗ ████║
+██╔████╔██║
+██║╚██╔╝██║
+██║ ╚═╝ ██║
+╚═╝     ╚═╝
+@N
+███╗   ██╗
+████╗  ██║
+██╔██╗ ██║
+██║╚██╗██║
+██║ ╚████║
+╚═╝  ╚═══╝
+@O
+ ██████╗ 
+██╔═══██╗
+██║   ██║
+██║   ██║
+╚██████╔╝
+ ╚═════╝ 
+@P
+██████╗ 
+██╔══██╗
+██████╔╝
+██╔═══╝ 
+██║     
+╚═╝     
+@Q
+ ██████╗ 
+██╔═══██╗
+██║   ██║
+██║▄▄ ██║
+╚██████╔╝
+ ╚══▀▀═╝ 
+@R
+██████╗ 
+██╔══██╗
+██████╔╝
+██╔══██╗
+██║  ██║
+╚═╝  ╚═╝
+@S
+███████╗
+██╔════╝
+███████╗
+╚════██║
+███████║
+╚══════╝
+@T
+████████╗
+╚══██╔══╝
+   ██║   
+   ██║   
+   ██║   
+   ╚═╝   
+@U
+██╗   ██╗
+██║   ██║
+██║   ██║
+██║   ██║
+╚██████╔╝
+ ╚═════╝ 
+@V
+██╗   ██╗
+██║   ██║
+██║   ██║
+╚██╗ ██╔╝
+ ╚████╔╝ 
+  ╚═══╝  
+@W
+██╗    ██╗
+██║    ██║
+██║ █╗ ██║
+██║███╗██║
+╚███╔███╔╝
+ ╚══╝╚══╝ 
+@X
+██╗  ██╗
+╚██╗██╔╝
+ ╚███╔╝ 
+ ██╔██╗ 
+██╔╝ ██╗
+╚═╝  ╚═╝
+@Y
+██╗   ██╗
+╚██╗ ██╔╝
+ ╚████╔╝ 
+  ╚██╔╝  
+   ██║   
+   ╚═╝   
+@Z
+███████╗
+╚══███╔╝
+  ███╔╝ 
+ ███╔╝  
+███████╗
+╚══════╝
+@0
+ ██████╗ 
+██╔═████╗
+██║██╔██║
+████╔╝██║
+╚██████╔╝
+ ╚═════╝ 
+@1
+ ██╗
+███║
+╚██║
+ ██║
+ ██║
+ ╚═╝
+@2
+██████╗ 
+╚════██╗
+ █████╔╝
+██╔═══╝ 
+███████╗
+╚══════╝
+@3
+██████╗ 
+╚════██╗
+ █████╔╝
+ ╚═══██╗
+██████╔╝
+╚═════╝ 
+@4
+██╗  ██╗
+██║  ██║
+███████║
+╚════██║
+     ██║
+     ╚═╝
+@5
+███████╗
+██╔════╝
+██████╗ 
+╚════██╗
+██████╔╝
+╚═════╝ 
+@6
+ ██████╗ 
+██╔════╝ 
+███████╗ 
+██╔═══██╗
+╚██████╔╝
+ ╚═════╝ 
+@7
+███████╗
+╚════██║
+    ██╔╝
+   ██╔╝ 
+   ██║  
+   ╚═╝  
+@8
+ █████╗ 
+██╔══██╗
+╚█████╔╝
+██╔══██╗
+╚█████╔╝
+ ╚════╝ 
+@9
+ █████╗ 
+██╔══██╗
+╚██████║
+ ╚═══██║
+ █████╔╝
+ ╚════╝ 
+ROEZ_GLYPHS_END
+ROEZ_GLYPH_DATA=${ROEZ_GLYPH_DATA%$'\n'}
+
+ascii_reset() { ASCII_KEY=''; }
+
+# ascii_init LIBDIR UNICODE(1|0) : load the built-in glyphs, then LIBDIR overrides
+ascii_init() {
+    local libdir=$1 uni=$2 key="$1|$2"
+    if [[ $ASCII_KEY == "$key" ]]; then return 0; fi
+    ASCII_KEY=$key
+    GLY_ROW=(); GLY_W=(); ASCII_WARN=(); ASCII_PH=()
+
+    local -A raw_n=() raw_row=() wcount=()
+    local line cur='' n=0 c r i k v sub f name stem ch saved blk
+    local -a rows=()
+
+    while IFS= read -r line; do
+        if [[ $line == @? ]]; then cur=${line:1}; n=0; raw_n[$cur]=0; continue; fi
+        raw_row["$cur:$n"]=$line
+        n=$(( n + 1 )); raw_n[$cur]=$n
+    done <<<"$ROEZ_GLYPH_DATA"
+
+    if [[ -n $libdir && -d $libdir ]]; then
+        saved=$(shopt -p nullglob nocaseglob)
+        shopt -s nullglob nocaseglob
+        for sub in letters numbers; do
+            [[ -d $libdir/$sub ]] || continue
+            for f in "$libdir/$sub"/*.txt; do
+                name=${f##*/}; stem=${name%.*}
+                (( ${#stem} == 1 )) || continue
+                ch=${stem^^}
+                [[ $SUPPORTED_CHARS == *"$ch"* ]] || continue
+                if ! { mapfile -t rows < "$f"; } 2>/dev/null; then
+                    ASCII_WARN+=("Cannot read $name: unreadable"); continue
+                fi
+                for i in "${!rows[@]}"; do
+                    rows[i]=${rows[i]%$'\r'}
+                    rows[i]=${rows[i]//$'\t'/    }
+                done
+                while (( ${#rows[@]} > 0 )) && [[ -z ${rows[-1]} ]]; do unset 'rows[-1]'; done
+                if (( ${#rows[@]} == 0 )); then ASCII_WARN+=("Empty glyph file: $name"); continue; fi
+                for (( i = 0; i < ${raw_n[$ch]:-0}; i++ )); do unset "raw_row[$ch:$i]"; done
+                for i in "${!rows[@]}"; do raw_row["$ch:$i"]=${rows[i]}; done
+                raw_n[$ch]=${#rows[@]}
+            done
+        done
+        eval "$saved"
+    fi
+
+    if (( ! uni )); then
+        for k in "${!raw_row[@]}"; do
+            v=${raw_row[$k]}
+            v=${v//█/#}; v=${v//▄/#}; v=${v//▀/#}; v=${v//═/=}; v=${v//║/|}
+            v=${v//╔/+}; v=${v//╗/+}; v=${v//╚/+}; v=${v//╝/+}
+            raw_row[$k]=$v
+        done
+    fi
+
+    local height=0 maxw=0 w
+    for c in "${!raw_n[@]}"; do
+        if (( raw_n[$c] > height )); then height=${raw_n[$c]}; fi
+    done
+    if (( height == 0 )); then height=$DEFAULT_HEIGHT_FALLBACK; fi
+    ASCII_HEIGHT=$height
+
+    for c in "${!raw_n[@]}"; do
+        w=0
+        for (( r = 0; r < raw_n[$c]; r++ )); do
+            if (( ${#raw_row["$c:$r"]} > w )); then w=${#raw_row["$c:$r"]}; fi
+        done
+        for (( r = 0; r < height; r++ )); do
+            if (( r < raw_n[$c] )); then v=${raw_row["$c:$r"]}; else v=''; fi
+            spaces $(( w - ${#v} ))
+            GLY_ROW["$c:$r"]=$v$REPLY
+        done
+        GLY_W[$c]=$w
+        wcount[$w]=$(( ${wcount[$w]:-0} + 1 ))
+        if (( w > maxw )); then maxw=$w; fi
+    done
+
+    local missing=''
+    for (( i = 0; i < ${#SUPPORTED_CHARS}; i++ )); do
+        c=${SUPPORTED_CHARS:i:1}
+        if [[ -z ${GLY_W[$c]+x} ]]; then
+            if [[ -n $missing ]]; then missing+=', '; fi
+            missing+=$c
+        fi
+    done
+    if [[ -n $missing ]]; then
+        ASCII_WARN+=("Missing ASCII files for: $missing (placeholder boxes used)")
+    fi
+
+    # placeholder box: most common glyph width (ties go to the narrower width)
+    local best=0 cnt
+    ASCII_PH_W=8
+    for (( w = 0; w <= maxw; w++ )); do
+        cnt=${wcount[$w]:-0}
+        if (( cnt > best )); then best=$cnt; ASCII_PH_W=$w; fi
+    done
+    if (( ASCII_PH_W < 2 )); then ASCII_PH_W=2; fi
+    blk='█'; if (( ! uni )); then blk='#'; fi
+    for (( r = 0; r < height; r++ )); do
+        if (( r == 0 || r == height - 1 )); then
+            rep "$blk" "$ASCII_PH_W"; ASCII_PH+=("$REPLY")
+        else
+            spaces $(( ASCII_PH_W - 2 )); ASCII_PH+=("$blk$REPLY$blk")
+        fi
+    done
+
+    if (( ${#GLY_W[@]} > 0 )); then ASCII_MIN_W=$maxw; else ASCII_MIN_W=$ASCII_PH_W; fi
+}
+DEFAULT_HEIGHT_FALLBACK=6
+
+# glyph_width CHAR -> REPLY
+glyph_width() {
+    if [[ -n ${GLY_W[$1]+x} ]]; then REPLY=${GLY_W[$1]}; else REPLY=$ASCII_PH_W; fi
+}
+
+# word_width WORD -> REPLY (sum of glyph widths)
+word_width() {
+    local word=$1 i total=0
+    for (( i = 0; i < ${#word}; i++ )); do
+        glyph_width "${word:i:1}"; total=$(( total + REPLY ))
+    done
+    REPLY=$total
+}
+
+# resolve_char CHAR : base ASCII letters/digits for CHAR in RESOLVED ('' if unsupported)
+resolve_char() {
+    local c=$1 up i
+    RESOLVED=''
+    case $c in
+        ß|ẞ) RESOLVED=SS; return 0;;
+    esac
+    up=${c^^}
+    if [[ ${#up} == 1 && $SUPPORTED_CHARS == *"$up"* ]]; then RESOLVED=$up; return 0; fi
+    for i in "${!FOLD_SETS[@]}"; do
+        if [[ ${FOLD_SETS[i]} == *"$c"* ]]; then RESOLVED=${FOLD_BASE[i]}; return 0; fi
+    done
+    return 1
+}
+
+# split_word WORD LIMIT -> SPLIT[] : pieces of WORD no wider than LIMIT (one glyph minimum)
+split_word() {
+    local word=$1 limit=$2 cur='' c i
+    SPLIT=()
+    word_width "$word"
+    if (( REPLY <= limit )); then SPLIT=("$word"); return 0; fi
+    for (( i = 0; i < ${#word}; i++ )); do
+        c=${word:i:1}
+        if [[ -n $cur ]]; then
+            word_width "$cur$c"
+            if (( REPLY > limit )); then SPLIT+=("$cur"); cur=''; fi
+        fi
+        cur+=$c
+    done
+    if [[ -n $cur ]]; then SPLIT+=("$cur"); fi
+}
+
+# ascii_render TEXT [MAX_WIDTH] -> ASCII_OUT[] ; unsupported characters -> ASCII_SKIPPED[]
+# Words that do not fit MAX_WIDTH wrap onto extra banner rows.
+ascii_render() {
+    local text=$1 maxw=${2:-0}
+    ASCII_OUT=(); ASCII_SKIPPED=()
+    local -a tokens=() words=() chunks=() plines=() ws=()
+    local token word ch i s limit chunk cur_line='' cur_w=0 w r wi c row sep pline
+    local IFS=$' \t\n'
+    set -f; tokens=($text); set +f
+
+    for token in "${tokens[@]}"; do
+        word=''
+        for (( i = 0; i < ${#token}; i++ )); do
+            ch=${token:i:1}
+            if resolve_char "$ch"; then
+                word+=$RESOLVED
+            else
+                for s in "${ASCII_SKIPPED[@]}"; do [[ $s == "$ch" ]] && continue 2; done
+                ASCII_SKIPPED+=("$ch")
+            fi
+        done
+        if [[ -n $word ]]; then words+=("$word"); fi
+    done
+    if (( ${#words[@]} == 0 )); then return 0; fi
+
+    if (( maxw > 0 )); then limit=$maxw; else limit=1000000; fi
+    for word in "${words[@]}"; do
+        split_word "$word" "$limit"
+        chunks+=("${SPLIT[@]}")
+    done
+
+    for chunk in "${chunks[@]}"; do
+        word_width "$chunk"; w=$REPLY
+        if [[ -n $cur_line ]] && (( cur_w + SPACE_W + w > limit )); then
+            plines+=("$cur_line"); cur_line=$chunk; cur_w=$w
+        elif [[ -n $cur_line ]]; then
+            cur_line+=" $chunk"; cur_w=$(( cur_w + SPACE_W + w ))
+        else
+            cur_line=$chunk; cur_w=$w
+        fi
+    done
+    if [[ -n $cur_line ]]; then plines+=("$cur_line"); fi
+
+    spaces "$SPACE_W"; sep=$REPLY
+    for (( i = 0; i < ${#plines[@]}; i++ )); do
+        if (( i > 0 )); then ASCII_OUT+=(''); fi
+        pline=${plines[i]}
+        set -f; ws=($pline); set +f
+        for (( r = 0; r < ASCII_HEIGHT; r++ )); do
+            row=''
+            for (( wi = 0; wi < ${#ws[@]}; wi++ )); do
+                if (( wi > 0 )); then row+=$sep; fi
+                word=${ws[wi]}
+                for (( c = 0; c < ${#word}; c++ )); do
+                    ch=${word:c:1}
+                    if [[ -n ${GLY_W[$ch]+x} ]]; then row+=${GLY_ROW["$ch:$r"]}; else row+=${ASCII_PH[r]}; fi
+                done
+            done
+            rtrim "$row"; ASCII_OUT+=("$REPLY")
+        done
+    done
+}
+
+# ============================================================ greeting
+# time_greeting HOUR -> REPLY
+time_greeting() {
+    local h=$(( 10#$1 ))
+    if (( h >= 5 && h <= 10 )); then REPLY="Good Morning"
+    elif (( h >= 11 && h <= 14 )); then REPLY="Good Afternoon"
+    elif (( h >= 15 && h <= 17 )); then REPLY="Good Day"
+    else REPLY="Good Evening"
+    fi
+}
+
+# build_greeting USERNAME SETTING HOUR -> REPLY
+#   "auto" -> "<time greeting>, <username>!" ; anything else is custom text with
+#   {username} and {greeting} replaced.
+build_greeting() {
+    local user=$1 setting=$2 base text
+    time_greeting "$3"; base=$REPLY
+    trim "$setting"; text=$REPLY
+    if [[ -z $text || ${text,,} == auto ]]; then REPLY="$base, $user!"; return; fi
+    text=${text//'{username}'/"$user"}
+    text=${text//'{greeting}'/"$base"}
+    REPLY=$text
+}
+
+# local_hour -> REPLY (0-23)
+local_hour() {
+    local h
+    printf -v h '%(%H)T' -1
+    REPLY=$(( 10#$h ))
+}
+
+# ============================================================ JSON (config files only)
+declare -gA ITEM_T=() ITEM_S=() ITEM_D=()
+declare -ga CFG_KEYS=() CFG_TYPE=() CFG_STR=() CFG_DESC=() V_IT=() V_IS=() V_ID=()
+J_TEXT=''; J_POS=0; J_LEN=0; J_ERR=''; J_STR=''; J_HEX=0; J_ROOT_T=''
+V_T=''; V_S=''; V_D=''
+
+# json_quote TEXT -> REPLY : JSON string literal (with quotes)
+json_quote() {
+    local s=$1 out='' ch code i
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\r'/\\r}
+    s=${s//$'\t'/\\t}
+    if [[ $s == *[[:cntrl:]]* ]]; then
+        for (( i = 0; i < ${#s}; i++ )); do
+            ch=${s:i:1}
+            if [[ $ch == [[:cntrl:]] ]]; then
+                printf -v code '%d' "'$ch"
+                if (( code < 32 )); then printf -v code '\\u%04x' "$code"; out+=$code; continue; fi
+            fi
+            out+=$ch
+        done
+        s=$out
+    fi
+    REPLY="\"$s\""
+}
+
+j_err() {
+    local before=${J_TEXT:0:J_POS} nl
+    nl=${before//[!$'\n']/}
+    J_ERR="$1 (line $(( ${#nl} + 1 )))"
+}
+
+j_skip_ws() {
+    local c
+    while (( J_POS < J_LEN )); do
+        c=${J_TEXT:J_POS:1}
+        case $c in
+            ' '|$'\t'|$'\n'|$'\r') J_POS=$(( J_POS + 1 ));;
+            *) break;;
+        esac
+    done
+}
+
+j_hex4() {
+    local h=${J_TEXT:J_POS:4}
+    if (( ${#h} < 4 )); then j_err "short unicode escape"; return 1; fi
+    if [[ ! $h =~ ^[[:xdigit:]]{4}$ ]]; then j_err "bad hex digit"; return 1; fi
+    J_HEX=$(( 16#$h )); J_POS=$(( J_POS + 4 ))
+}
+
+# \uXXXX (and surrogate pairs) appended to J_STR; the "\u" is already consumed
+j_unicode() {
+    local first second code h
+    j_hex4 || return 1
+    first=$J_HEX
+    if (( first >= 0xD800 && first < 0xDC00 )); then
+        if [[ ${J_TEXT:J_POS:2} == '\u' ]]; then
+            J_POS=$(( J_POS + 2 ))
+            j_hex4 || return 1
+            second=$J_HEX
+            if (( second >= 0xDC00 && second < 0xE000 )); then
+                code=$(( 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00) ))
+            else j_err "invalid surrogate pair"; return 1; fi
+        else j_err "invalid surrogate pair"; return 1; fi
+    elif (( first >= 0xDC00 && first < 0xE000 )); then
+        j_err "invalid unicode escape"; return 1
+    else
+        code=$first
+    fi
+    if (( code == 0 )); then return 0; fi
+    printf -v h '%08x' "$code"
+    printf -v h "\\U$h"
+    J_STR+=$h
+}
+
+# j_string : parse a string literal starting at J_POS into J_STR
+j_string() {
+    local c e code
+    J_STR=''
+    if [[ ${J_TEXT:J_POS:1} != '"' ]]; then j_err "expected '\"'"; return 1; fi
+    J_POS=$(( J_POS + 1 ))
+    while :; do
+        if (( J_POS >= J_LEN )); then j_err "unterminated string"; return 1; fi
+        c=${J_TEXT:J_POS:1}; J_POS=$(( J_POS + 1 ))
+        case $c in
+            '"') return 0;;
+            '\')
+                if (( J_POS >= J_LEN )); then j_err "unterminated escape"; return 1; fi
+                e=${J_TEXT:J_POS:1}; J_POS=$(( J_POS + 1 ))
+                case $e in
+                    '"') J_STR+='"';;
+                    '\') J_STR+='\';;
+                    /) J_STR+='/';;
+                    b) J_STR+=$'\b';;
+                    f) J_STR+=$'\f';;
+                    n) J_STR+=$'\n';;
+                    r) J_STR+=$'\r';;
+                    t) J_STR+=$'\t';;
+                    u) j_unicode || return 1;;
+                    *) j_err "invalid escape"; return 1;;
+                esac;;
+            *)
+                if [[ $c == [[:cntrl:]] ]]; then
+                    printf -v code '%d' "'$c"
+                    if (( code < 32 )); then j_err "control character in string"; return 1; fi
+                fi
+                J_STR+=$c;;
+        esac
+    done
+}
+
+j_literal() {   # WORD TYPE
+    local word=$1
+    if [[ ${J_TEXT:J_POS:${#word}} != "$word" ]]; then j_err "invalid literal"; return 1; fi
+    J_POS=$(( J_POS + ${#word} ))
+    V_T=$2; V_S=$word; V_D=$word
+}
+
+j_number() {
+    local start=$J_POS c tok
+    local re='^-?(0|[1-9][[:digit:]]*)(\.[[:digit:]]+)?([eE][+-]?[[:digit:]]+)?$'
+    while (( J_POS < J_LEN )); do
+        c=${J_TEXT:J_POS:1}
+        case $c in
+            [0123456789+.eE-]) J_POS=$(( J_POS + 1 ));;
+            *) break;;
+        esac
+    done
+    tok=${J_TEXT:start:J_POS-start}
+    if [[ $tok =~ $re ]]; then V_T=num; V_S=$tok; V_D=$tok; return 0; fi
+    j_err "invalid number"; return 1
+}
+
+# j_value DEPTH : sets V_T (str|num|bool|null|arr|obj), V_S (decoded text), V_D (JSON-ish description)
+j_value() {
+    local depth=$1 c
+    if (( depth > 32 )); then j_err "nesting too deep"; return 1; fi
+    c=${J_TEXT:J_POS:1}
+    case $c in
+        '') j_err "unexpected end of input"; return 1;;
+        '{') j_object "$depth";;
+        '[') j_array "$depth";;
+        '"') j_string || return 1; V_T=str; V_S=$J_STR; json_quote "$J_STR"; V_D=$REPLY;;
+        t) j_literal true bool;;
+        f) j_literal false bool;;
+        n) j_literal null null;;
+        [0123456789-]) j_number;;
+        *) j_err "unexpected character"; return 1;;
+    esac
+}
+
+j_array() {
+    local depth=$1 d='' i
+    local -a it_t=() it_s=() it_d=()
+    J_POS=$(( J_POS + 1 ))
+    j_skip_ws
+    if [[ ${J_TEXT:J_POS:1} == ']' ]]; then
+        J_POS=$(( J_POS + 1 ))
+        V_T=arr; V_S=''; V_D='[]'; V_IT=(); V_IS=(); V_ID=()
+        return 0
+    fi
+    while :; do
+        j_skip_ws
+        j_value $(( depth + 1 )) || return 1
+        it_t+=("$V_T"); it_s+=("$V_S"); it_d+=("$V_D")
+        j_skip_ws
+        case ${J_TEXT:J_POS:1} in
+            ,) J_POS=$(( J_POS + 1 ));;
+            ']') J_POS=$(( J_POS + 1 )); break;;
+            *) j_err "expected ',' or ']'"; return 1;;
+        esac
+    done
+    for (( i = 0; i < ${#it_d[@]}; i++ )); do
+        if (( i > 0 )); then d+=', '; fi
+        d+=${it_d[i]}
+    done
+    V_T=arr; V_S=''; V_D="[$d]"
+    V_IT=("${it_t[@]}"); V_IS=("${it_s[@]}"); V_ID=("${it_d[@]}")
+}
+
+j_object() {
+    local depth=$1 key idx j
+    J_POS=$(( J_POS + 1 ))
+    j_skip_ws
+    if [[ ${J_TEXT:J_POS:1} == '}' ]]; then
+        J_POS=$(( J_POS + 1 )); V_T=obj; V_S=''; V_D='{...}'
+        return 0
+    fi
+    while :; do
+        j_skip_ws
+        if [[ ${J_TEXT:J_POS:1} != '"' ]]; then j_err "expected string key"; return 1; fi
+        j_string || return 1
+        key=$J_STR
+        j_skip_ws
+        if [[ ${J_TEXT:J_POS:1} != ':' ]]; then j_err "expected ':'"; return 1; fi
+        J_POS=$(( J_POS + 1 ))
+        j_skip_ws
+        j_value $(( depth + 1 )) || return 1
+        if (( depth == 0 )); then
+            idx=${#CFG_KEYS[@]}
+            CFG_KEYS+=("$key"); CFG_TYPE+=("$V_T"); CFG_STR+=("$V_S"); CFG_DESC+=("$V_D")
+            if [[ $V_T == arr ]]; then
+                for (( j = 0; j < ${#V_IT[@]}; j++ )); do
+                    ITEM_T["$idx:$j"]=${V_IT[j]}; ITEM_S["$idx:$j"]=${V_IS[j]}; ITEM_D["$idx:$j"]=${V_ID[j]}
+                done
+            fi
+        fi
+        j_skip_ws
+        case ${J_TEXT:J_POS:1} in
+            ,) J_POS=$(( J_POS + 1 ));;
+            '}') J_POS=$(( J_POS + 1 )); break;;
+            *) j_err "expected ',' or '}'"; return 1;;
+        esac
+    done
+    V_T=obj; V_S=''; V_D='{...}'
+}
+
+# json_parse TEXT : fills CFG_* for a top-level object; status 1 + J_ERR on syntax errors
+json_parse() {
+    J_TEXT=$1; J_POS=0; J_LEN=${#1}; J_ERR=''; J_ROOT_T=''
+    CFG_KEYS=(); CFG_TYPE=(); CFG_STR=(); CFG_DESC=(); ITEM_T=(); ITEM_S=(); ITEM_D=()
+    j_skip_ws
+    j_value 0 || return 1
+    J_ROOT_T=$V_T
+    j_skip_ws
+    if (( J_POS < J_LEN )); then j_err "unexpected trailing characters"; return 1; fi
+    return 0
+}
+
+# ============================================================ configuration
+# Config lives in C_* globals; C_GRADIENT is an array; flags are 1/0.
+
+config_dir() {
+    if [[ -n ${XDG_CONFIG_HOME-} ]]; then REPLY="$XDG_CONFIG_HOME/roezfetch"
+    elif [[ -n ${HOME-} ]]; then REPLY="$HOME/.config/roezfetch"
+    else REPLY="."
+    fi
+}
+
+config_default_path() { config_dir; REPLY="$REPLY/config.json"; }
+
+config_defaults() {
+    local u=''
+    if [[ -n ${USER-} ]]; then u=$USER
+    elif [[ -n ${USERNAME-} ]]; then u=$USERNAME
+    elif [[ -n ${LOGNAME-} ]]; then u=$LOGNAME
+    fi
+    u=${u^^}; trim "$u"; u=$REPLY
+    if [[ -z $u ]]; then u=USER; fi
+    C_USERNAME=${u:0:MAX_USERNAME}
+    C_COLOR_MODE=gradient
+    C_SOLID=cyan
+    C_GRADIENT=(purple pink)
+    C_GREETING=auto
+    C_SHOW_ASCII=1
+    C_SHOW_INFO=1
+    C_LAYOUT=compact
+}
+
+cfg_warn() { CFG_WARN+=("$1"); }
+
+# cfg_choice KEY TYPE TEXT DESC CURRENT ALLOWED... -> CHOICE_OK (1|0), CHOICE_VAL
+cfg_choice() {
+    local key=$1 t=$2 s=$3 d=$4 cur=$5 a list='' low
+    shift 5
+    CHOICE_OK=0
+    if [[ $t == str ]]; then
+        trim "$s"; low=${REPLY,,}
+        for a in "$@"; do
+            if [[ $low == "$a" ]]; then CHOICE_VAL=$low; CHOICE_OK=1; return 0; fi
+        done
+    fi
+    for a in "$@"; do if [[ -n $list ]]; then list+=', '; fi; list+=$a; done
+    cfg_warn "Invalid '$key': $d (use $list); using '$cur'."
+}
+
+# cfg_bool KEY TYPE TEXT DESC CURRENT(1|0) -> BOOL_OK, BOOL_VAL
+cfg_bool() {
+    local key=$1 t=$2 s=$3 d=$4 cur=$5 curtxt=false
+    BOOL_OK=0
+    if [[ $t == bool ]]; then
+        BOOL_OK=1
+        if [[ $s == true ]]; then BOOL_VAL=1; else BOOL_VAL=0; fi
+        return 0
+    fi
+    if (( cur )); then curtxt=true; fi
+    cfg_warn "Invalid '$key': $d (use true or false); using $curtxt."
+}
+
+# validate_config : CFG_* (from json_parse) -> C_* with CFG_WARN[] ; invalid values fall back
+validate_config() {
+    config_defaults
+    CFG_WARN=()
+    if [[ $J_ROOT_T != obj ]]; then
+        cfg_warn "Config root must be a JSON object; using defaults."
+        return 0
+    fi
+    local i j key t s d name
+    local -a grad
+    for (( i = 0; i < ${#CFG_KEYS[@]}; i++ )); do
+        key=${CFG_KEYS[i]}; t=${CFG_TYPE[i]}; s=${CFG_STR[i]}; d=${CFG_DESC[i]}
+        case $key in
+            username)
+                trim "$s"; name=$REPLY
+                if [[ $t == str && -n $name ]]; then
+                    if (( ${#name} > MAX_USERNAME )); then
+                        cfg_warn "'username' longer than $MAX_USERNAME characters; truncated."
+                        name=${name:0:MAX_USERNAME}
+                    fi
+                    C_USERNAME=$name
+                else
+                    cfg_warn "Invalid 'username': $d; using '$C_USERNAME'."
+                fi;;
+            color_mode)
+                cfg_choice color_mode "$t" "$s" "$d" "$C_COLOR_MODE" "${COLOR_MODES[@]}"
+                if (( CHOICE_OK )); then C_COLOR_MODE=$CHOICE_VAL; fi;;
+            layout)
+                cfg_choice layout "$t" "$s" "$d" "$C_LAYOUT" "${LAYOUTS[@]}"
+                if (( CHOICE_OK )); then C_LAYOUT=$CHOICE_VAL; fi;;
+            show_ascii)
+                cfg_bool show_ascii "$t" "$s" "$d" "$C_SHOW_ASCII"
+                if (( BOOL_OK )); then C_SHOW_ASCII=$BOOL_VAL; fi;;
+            show_system_info)
+                cfg_bool show_system_info "$t" "$s" "$d" "$C_SHOW_INFO"
+                if (( BOOL_OK )); then C_SHOW_INFO=$BOOL_VAL; fi;;
+            solid_color)
+                if [[ $t == str ]] && is_valid_color "$s"; then
+                    trim "$s"; C_SOLID=${REPLY,,}
+                else
+                    cfg_warn "Invalid 'solid_color': $d; using '$C_SOLID'."
+                fi;;
+            gradient_colors)
+                grad=()
+                if [[ $t == arr ]]; then
+                    for (( j = 0; ; j++ )); do
+                        [[ -n ${ITEM_T["$i:$j"]+x} ]] || break
+                        if [[ ${ITEM_T["$i:$j"]} == str ]] && is_valid_color "${ITEM_S["$i:$j"]}"; then
+                            trim "${ITEM_S["$i:$j"]}"; grad+=("${REPLY,,}")
+                        else
+                            cfg_warn "Invalid gradient color ${ITEM_D["$i:$j"]} ignored."
+                        fi
+                    done
+                fi
+                if (( ${#grad[@]} >= 2 )); then
+                    C_GRADIENT=("${grad[@]}")
+                else
+                    cfg_warn "'gradient_colors' needs at least 2 valid colors; using defaults."
+                fi;;
+            greeting)
+                trim "$s"
+                if [[ $t == str && -n $REPLY ]]; then C_GREETING=$REPLY
+                else cfg_warn "Invalid 'greeting': $d; using 'auto'."; fi;;
+            ascii_style) ;;   # removed setting from older versions: ignored silently
+            *) cfg_warn "Unknown setting '$key' ignored.";;
+        esac
+    done
+}
+
+# load_config PATH : fills C_* ; CFG_WARN[] has warnings. A missing file gives defaults.
+load_config() {
+    local path=$1 text label=${1##*/}
+    CFG_WARN=()
+    if [[ ! -f $path ]]; then config_defaults; return 0; fi
+    if ! text=$(<"$path") 2>/dev/null; then
+        config_defaults; cfg_warn "Cannot read $label: permission denied; using defaults."; return 0
+    fi
+    if ! json_parse "$text"; then
+        config_defaults; cfg_warn "$label is not valid JSON ($J_ERR); using defaults."; return 0
+    fi
+    validate_config
+}
+
+# config_json -> REPLY : the config as JSON text
+config_json() {
+    local grad='' g out
+    for g in "${C_GRADIENT[@]}"; do
+        json_quote "$g"
+        if [[ -n $grad ]]; then grad+=', '; fi
+        grad+=$REPLY
+    done
+    out=$'{\n'
+    json_quote "$C_USERNAME";   out+="    \"username\": $REPLY,"$'\n'
+    json_quote "$C_COLOR_MODE"; out+="    \"color_mode\": $REPLY,"$'\n'
+    json_quote "$C_SOLID";      out+="    \"solid_color\": $REPLY,"$'\n'
+    out+="    \"gradient_colors\": [$grad],"$'\n'
+    json_quote "$C_GREETING";   out+="    \"greeting\": $REPLY,"$'\n'
+    if (( C_SHOW_ASCII )); then out+=$'    "show_ascii": true,\n'; else out+=$'    "show_ascii": false,\n'; fi
+    if (( C_SHOW_INFO )); then out+=$'    "show_system_info": true,\n'; else out+=$'    "show_system_info": false,\n'; fi
+    json_quote "$C_LAYOUT";     out+="    \"layout\": $REPLY"$'\n'
+    out+=$'}\n'
+    REPLY=$out
+}
+
+# save_config PATH : atomic write (temp file + rename), creating parent folders
+save_config() {
+    local path=$1 dir tmp
+    dir=${path%/*}
+    if [[ $dir != "$path" && -n $dir ]]; then mkdir -p -- "$dir" 2>/dev/null || return 1; fi
+    tmp="$path.tmp"
+    config_json
+    printf '%s' "$REPLY" > "$tmp" 2>/dev/null || return 1
+    mv -f -- "$tmp" "$path" 2>/dev/null || return 1
+    return 0
+}
+
+# ============================================================ system information
+# Linux first (/proc, /etc/os-release, df); anything unreadable shows "Unavailable".
+
+KT_FRAG=(gnome-terminal ptyxis konsole xfce4-terminal mate-terminal lxterminal qterminal alacritty kitty
+         wezterm ghostty foot terminator tilix urxvt xterm terminology windowsterminal conhost)
+KT_NAME=("GNOME Terminal" Ptyxis Konsole "XFCE Terminal" "MATE Terminal" LXTerminal QTerminal Alacritty kitty
+         WezTerm Ghostty foot Terminator Tilix rxvt-unicode XTerm Terminology "Windows Terminal" "Windows Console")
+
+# format_bytes BYTES -> REPLY : 1536 -> "1.5 KiB"
+format_bytes() {
+    local b=$1 i=0 div=1 tenths
+    local -a units=(B KiB MiB GiB TiB)
+    if (( b < 0 )); then b=0; fi
+    while (( i < 4 && b >= div * 1024 )); do div=$(( div * 1024 )); i=$(( i + 1 )); done
+    if (( i == 0 )); then REPLY="$b B"; return; fi
+    div_round_even $(( b * 10 )) "$div"; tenths=$REPLY
+    REPLY="$(( tenths / 10 )).$(( tenths % 10 )) ${units[i]}"
+}
+
+# format_uptime SECONDS -> REPLY : 9420 -> "2 hours, 37 minutes"
+format_uptime() {
+    local s=$1 d h m out='' v name
+    d=$(( s / 86400 )); h=$(( (s % 86400) / 3600 )); m=$(( (s % 3600) / 60 ))
+    for v in "$d day" "$h hour" "$m minute"; do
+        name=${v#* }; v=${v%% *}
+        if (( v > 0 )); then
+            if [[ -n $out ]]; then out+=', '; fi
+            out+="$v $name"; if (( v != 1 )); then out+=s; fi
+        fi
+    done
+    if [[ -z $out ]]; then out="less than a minute"; fi
+    REPLY=$out
+}
+
+# parse_pretty_name TEXT -> REPLY (status 1 if there is no usable PRETTY_NAME)
+parse_pretty_name() {
+    local line v
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ $line == PRETTY_NAME=* ]]; then
+            v=${line#PRETTY_NAME=}
+            trim "$v"; v=$REPLY
+            while [[ $v == [\"\']* ]]; do v=${v#?}; done
+            while [[ $v == *[\"\'] ]]; do v=${v%?}; done
+            trim "$v"; v=$REPLY
+            if [[ -n $v ]]; then REPLY=$v; return 0; fi
+        fi
+    done <<<"$1"
+    return 1
+}
+
+# parse_cpu_name TEXT -> REPLY (status 1 if no model name is found)
+parse_cpu_name() {
+    local key line k v
+    local -a words lines
+    mapfile -t lines <<<"$1"
+    for key in "model name" "Model" "Hardware" "cpu model"; do
+        for line in "${lines[@]}"; do
+            [[ $line == *:* ]] || continue
+            k=${line%%:*}; v=${line#*:}
+            trim "$k"
+            if [[ $REPLY == "$key" ]]; then
+                read -ra words <<<"$v"
+                if (( ${#words[@]} > 0 )); then REPLY="${words[*]}"; return 0; fi
+            fi
+        done
+    done
+    return 1
+}
+
+# meminfo_kib TEXT KEY -> REPLY (status 1 if missing/not numeric)
+meminfo_kib() {
+    local line k v
+    while IFS= read -r line; do
+        [[ $line == *:* ]] || continue
+        k=${line%%:*}; v=${line#*:}
+        trim "$k"
+        if [[ $REPLY == "$2" ]]; then
+            read -r v _ <<<"$v"
+            if [[ $v =~ ^[0-9]+$ ]]; then REPLY=$v; return 0; fi
+            return 1
+        fi
+    done <<<"$1"
+    return 1
+}
+
+# parse_df TEXT -> DF_USED DF_TOTAL (bytes) from `df -Pk` output
+parse_df() {
+    local -a lines f
+    mapfile -t lines <<<"$1"
+    (( ${#lines[@]} >= 2 )) || return 1
+    read -ra f <<<"${lines[1]}"
+    local n=${#f[@]}
+    (( n >= 6 )) || return 1
+    [[ ${f[n-5]} =~ ^[0-9]+$ && ${f[n-4]} =~ ^[0-9]+$ ]] || return 1
+    DF_TOTAL=$(( ${f[n-5]} * 1024 )); DF_USED=$(( ${f[n-4]} * 1024 ))
+}
+
+# stat_ppid TEXT -> REPLY : parent pid from "/proc/<pid>/stat" ("pid (comm) state ppid ...")
+stat_ppid() {
+    local rest=${1##*)} 
+    local -a f
+    [[ $1 == *')'* ]] || return 1
+    read -ra f <<<"$rest"
+    [[ ${f[1]-} =~ ^[0-9]+$ ]] || return 1
+    REPLY=${f[1]}
+}
+
+# terminal_from_names NAME... -> REPLY (status 1 if none is a known terminal)
+terminal_from_names() {
+    local name low i
+    for name in "$@"; do
+        low=${name,,}; low=${low//.exe/}
+        for i in "${!KT_FRAG[@]}"; do
+            if [[ $low == *"${KT_FRAG[i]}"* ]]; then REPLY=${KT_NAME[i]}; return 0; fi
+        done
+    done
+    return 1
+}
+
+get_os() {
+    local text
+    if [[ -r /etc/os-release ]] && text=$(</etc/os-release) 2>/dev/null; then
+        if parse_pretty_name "$text"; then return 0; fi
+    fi
+    case ${OSTYPE-} in
+        linux*) REPLY=Linux;;
+        darwin*) REPLY=macOS;;
+        msys*|cygwin*|win32*) REPLY=Windows;;
+        *) REPLY=$(uname -s 2>/dev/null) || return 1;;
+    esac
+    [[ -n $REPLY ]]
+}
+
+get_hostname() {
+    local v=''
+    [[ -r /proc/sys/kernel/hostname ]] && IFS= read -r v </proc/sys/kernel/hostname
+    if [[ -z $v && -r /etc/hostname ]]; then IFS= read -r v </etc/hostname; fi
+    if [[ -z $v ]]; then v=${HOSTNAME-}; fi
+    if [[ -z $v ]]; then v=${COMPUTERNAME-}; fi
+    if [[ -z $v ]]; then v=$(hostname 2>/dev/null); fi
+    trim "$v"
+    [[ -n $REPLY ]]
+}
+
+get_kernel() {
+    local v=''
+    [[ -r /proc/sys/kernel/osrelease ]] && IFS= read -r v </proc/sys/kernel/osrelease
+    trim "$v"
+    if [[ -n $REPLY ]]; then REPLY="Linux $REPLY"; return 0; fi
+    REPLY=$(uname -sr 2>/dev/null) || return 1
+    [[ -n $REPLY ]]
+}
+
+get_uptime() {
+    local up
+    [[ -r /proc/uptime ]] || return 1
+    read -r up _ </proc/uptime
+    up=${up%%.*}
+    [[ $up =~ ^[0-9]+$ ]] || return 1
+    format_uptime "$up"
+}
+
+get_cpu() {
+    local text name='' cores
+    if [[ -r /proc/cpuinfo ]]; then
+        text=$(</proc/cpuinfo)
+        if parse_cpu_name "$text"; then name=$REPLY; fi
+    fi
+    if [[ -z $name ]]; then
+        name=$(sysctl -n machdep.cpu.brand_string 2>/dev/null) || name=''
+    fi
+    trim "$name"; name=$REPLY
+    [[ -n $name ]] || return 1
+    cores=$(nproc 2>/dev/null) || cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null) || cores=''
+    if [[ $cores =~ ^[0-9]+$ ]]; then REPLY="$name ($cores)"; else REPLY=$name; fi
+}
+
+get_memory() {
+    local text total avail
+    [[ -r /proc/meminfo ]] || return 1
+    text=$(</proc/meminfo)
+    meminfo_kib "$text" MemTotal || return 1; total=$(( REPLY * 1024 ))
+    if meminfo_kib "$text" MemAvailable; then avail=$(( REPLY * 1024 ))
+    elif meminfo_kib "$text" MemFree; then avail=$(( REPLY * 1024 ))
+    else return 1; fi
+    local used=$(( total > avail ? total - avail : 0 )) u
+    format_bytes "$used"; u=$REPLY
+    format_bytes "$total"
+    REPLY="$u / $REPLY"
+}
+
+get_storage() {
+    local out u
+    out=$(df -Pk / 2>/dev/null) || return 1
+    parse_df "$out" || return 1
+    format_bytes "$DF_USED"; u=$REPLY
+    format_bytes "$DF_TOTAL"
+    REPLY="$u / $REPLY"
+}
+
+# parent_names -> PARENTS[] : ancestors of this process, nearest first (Linux /proc)
+parent_names() {
+    PARENTS=()
+    local pid=${PPID:-0} i comm stat
+    for (( i = 0; i < 12; i++ )); do
+        [[ -r /proc/$pid/comm ]] || break
+        IFS= read -r comm <"/proc/$pid/comm" || break
+        stat=$(<"/proc/$pid/stat") || break
+        PARENTS+=("$comm")
+        stat_ppid "$stat" || break
+        pid=$REPLY
+        (( pid > 1 )) || break
+    done
+}
+
+get_terminal() {
+    local prog
+    if [[ -n ${WT_SESSION-} ]]; then REPLY="Windows Terminal"; return 0; fi
+    prog=${TERM_PROGRAM-}
+    if [[ -n $prog ]]; then
+        case $prog in
+            vscode) REPLY="VS Code";;
+            Apple_Terminal) REPLY="Terminal.app";;
+            iTerm.app) REPLY=iTerm2;;
+            *) REPLY=$prog;;
+        esac
+        return 0
+    fi
+    parent_names
+    if (( ${#PARENTS[@]} > 0 )) && terminal_from_names "${PARENTS[@]}"; then return 0; fi
+    if [[ -n ${TERM-} ]]; then REPLY=$TERM; return 0; fi
+    return 1
+}
+
+INFO_LABELS=(OS Host Kernel Uptime CPU Memory Storage Terminal)
+INFO_GETTERS=(get_os get_hostname get_kernel get_uptime get_cpu get_memory get_storage get_terminal)
+
+# collect_info : fills INFO_K[] / INFO_V[] ; a failed lookup becomes "Unavailable"
+collect_info() {
+    INFO_K=(); INFO_V=()
+    local i v
+    for i in "${!INFO_LABELS[@]}"; do
+        REPLY=''
+        if "${INFO_GETTERS[i]}" 2>/dev/null; then v=$REPLY; else v=''; fi
+        trim "$v"; v=$REPLY
+        if [[ -z $v ]]; then v=Unavailable; fi
+        INFO_K+=("${INFO_LABELS[i]}"); INFO_V+=("$v")
+    done
+}
+
+# ============================================================ dashboard layout
+# Inputs : C_* config, ENV_COLS ENV_SUPPORT ENV_HOUR ENV_UNICODE ENV_LIBDIR,
+#          INFO_K/INFO_V (only when build_dashboard is called with "given").
+# Outputs: DASH_LINES[] and DASH_NOTES[].
+
+# trunc TEXT WIDTH -> REPLY : shorten to at most WIDTH characters, ending with an ellipsis
+trunc() {
+    local t=$1 w=$2 ell
+    if (( w <= 0 )); then REPLY=''; return; fi
+    if (( ${#t} <= w )); then REPLY=$t; return; fi
+    if (( ENV_UNICODE )); then ell='…'; else ell='.'; fi
+    if (( w == 1 )); then REPLY=$ell; return; fi
+    REPLY=${t:0:w-1}$ell
+}
+
+# info_block VALUE_WIDTH BOXED(1|0) -> RIGHT[] : coloured info lines, optionally in a box
+info_block() {
+    local vw=$1 boxed=$2 n=${#INFO_K[@]} i label_w=0 inner=0 used line lbl pad
+    local ar=${SCH_R[0]} ag=${SCH_G[0]} ab=${SCH_B[0]}
+    local -a vals=() lines=()
+    RIGHT=()
+    (( n > 0 )) || return 0
+    for (( i = 0; i < n; i++ )); do
+        if (( ${#INFO_K[i]} > label_w )); then label_w=${#INFO_K[i]}; fi
+    done
+    for (( i = 0; i < n; i++ )); do
+        trunc "${INFO_V[i]}" "$vw"; vals+=("$REPLY")
+        used=$(( label_w + 3 + ${#REPLY} ))
+        if (( used > inner )); then inner=$used; fi
+    done
+    for (( i = 0; i < n; i++ )); do
+        spaces $(( label_w - ${#INFO_K[i]} )); lbl=${INFO_K[i]}$REPLY
+        paint "$lbl" "$ar" "$ag" "$ab" 1; lbl=$REPLY
+        used=$(( label_w + 3 + ${#vals[i]} ))
+        spaces $(( inner - used )); pad=$REPLY
+        line="$lbl : ${vals[i]}$pad"
+        if (( ! boxed )) && [[ $ENV_SUPPORT == none ]]; then rtrim "$line"; line=$REPLY; fi
+        lines+=("$line")
+    done
+    if (( ! boxed )); then RIGHT=("${lines[@]}"); return 0; fi
+
+    local tl tr bl br h v hz edge_v
+    if (( ENV_UNICODE )); then tl='╭'; tr='╮'; bl='╰'; br='╯'; h='─'; v='│'
+    else tl='+'; tr='+'; bl='+'; br='+'; h='-'; v='|'; fi
+    rep "$h" $(( inner + 2 )); hz=$REPLY
+    paint "$v" "$ar" "$ag" "$ab" 0; edge_v=$REPLY
+    paint "$tl$hz$tr" "$ar" "$ag" "$ab" 0; RIGHT+=("$REPLY")
+    for line in "${lines[@]}"; do RIGHT+=("$edge_v $line $edge_v"); done
+    paint "$bl$hz$br" "$ar" "$ag" "$ab" 0; RIGHT+=("$REPLY")
+}
+
+# build_dashboard live|given : see header above
+build_dashboard() {
+    local mode=${1:-live} cols=$ENV_COLS
+    local i j n greet left_w=0 label_w=0 max_val=0 boxed=0 extra=0 avail vw rows
+    local -a banner=() left_c=() left_w_of=() tmp=() one=()
+    DASH_LINES=(); DASH_NOTES=()
+    if (( cols <= 0 )); then cols=80; fi
+
+    build_scheme "$C_COLOR_MODE" "$C_SOLID" "${C_GRADIENT[@]}"
+
+    build_greeting "$C_USERNAME" "$C_GREETING" "$ENV_HOUR"
+    trunc "$REPLY" "$cols"; greet=$REPLY
+
+    if (( C_SHOW_INFO )); then
+        if [[ $mode == live ]]; then collect_info; fi
+    else
+        INFO_K=(); INFO_V=()
+    fi
+    n=${#INFO_K[@]}
+    if [[ $C_LAYOUT == boxed ]]; then boxed=1; extra=4; fi
+    for (( i = 0; i < n; i++ )); do
+        if (( ${#INFO_K[i]} > label_w )); then label_w=${#INFO_K[i]}; fi
+        if (( ${#INFO_V[i]} > max_val )); then max_val=${#INFO_V[i]}; fi
+    done
+
+    if (( C_SHOW_ASCII )); then
+        ascii_init "$ENV_LIBDIR" "$ENV_UNICODE"
+        if (( cols < ASCII_MIN_W )); then
+            trim "$C_USERNAME"; banner=("${REPLY^^}"); banner[0]=${banner[0]:0:cols}
+        else
+            ascii_render "$C_USERNAME" "$cols"; banner=("${ASCII_OUT[@]}")
+        fi
+        for i in "${ASCII_WARN[@]}"; do DASH_NOTES+=("$i"); done
+        if (( ${#ASCII_SKIPPED[@]} > 0 )); then
+            local sk=''
+            for i in "${ASCII_SKIPPED[@]}"; do if [[ -n $sk ]]; then sk+=' '; fi; sk+=$i; done
+            DASH_NOTES+=("Skipped unsupported characters in username: $sk")
+        fi
+    fi
+
+    # left column: banner, blank line, greeting
+    if (( ${#banner[@]} > 0 )); then
+        colorize_array left_c banner
+        for (( i = 0; i < ${#banner[@]}; i++ )); do
+            left_w_of+=("${#banner[i]}")
+            if (( ${#banner[i]} > left_w )); then left_w=${#banner[i]}; fi
+        done
+        left_c+=(''); left_w_of+=(0)
+    fi
+    one=("$greet"); colorize_array tmp one
+    left_c+=("${tmp[0]}"); left_w_of+=("${#greet}")
+    if (( ${#greet} > left_w )); then left_w=${#greet}; fi
+
+    # 1) side by side when the terminal is wide enough
+    if (( n > 0 )) && [[ $C_LAYOUT != stacked ]]; then
+        avail=$(( cols - left_w - GAP - extra - label_w - 3 ))
+        if (( avail >= (MIN_VALUE < max_val ? MIN_VALUE : max_val) )); then
+            vw=$avail; if (( vw < 1 )); then vw=1; fi
+            info_block "$vw" "$boxed"
+            rows=${#left_c[@]}; if (( ${#RIGHT[@]} > rows )); then rows=${#RIGHT[@]}; fi
+            spaces "$GAP"; local gap=$REPLY l r lw
+            for (( i = 0; i < rows; i++ )); do
+                l=${left_c[i]-}; lw=${left_w_of[i]:-0}; r=${RIGHT[i]-}
+                if [[ -z $r ]]; then DASH_LINES+=("$l"); continue; fi
+                spaces $(( left_w - lw ))
+                rtrim "$l$REPLY$gap$r"; DASH_LINES+=("$REPLY")
+            done
+            return 0
+        fi
+    fi
+
+    # 2) stacked
+    DASH_LINES=("${left_c[@]}")
+    if (( n > 0 )); then
+        vw=$(( cols - label_w - 3 - extra )); if (( vw < 1 )); then vw=1; fi
+        info_block "$vw" "$boxed"
+        DASH_LINES+=('' "${RIGHT[@]}")
+    fi
+}
+
+# ============================================================ interactive setup
+# snapshot / restore the C_* config (used by the "restart" option)
+cfg_snapshot() {
+    SNAP_USERNAME=$C_USERNAME; SNAP_MODE=$C_COLOR_MODE; SNAP_SOLID=$C_SOLID; SNAP_GRADIENT=("${C_GRADIENT[@]}")
+    SNAP_GREETING=$C_GREETING; SNAP_ASCII=$C_SHOW_ASCII; SNAP_INFO=$C_SHOW_INFO; SNAP_LAYOUT=$C_LAYOUT
+}
+cfg_restore() {
+    C_USERNAME=$SNAP_USERNAME; C_COLOR_MODE=$SNAP_MODE; C_SOLID=$SNAP_SOLID; C_GRADIENT=("${SNAP_GRADIENT[@]}")
+    C_GREETING=$SNAP_GREETING; C_SHOW_ASCII=$SNAP_ASCII; C_SHOW_INFO=$SNAP_INFO; C_LAYOUT=$SNAP_LAYOUT
+}
+
+# ask PROMPT DEFAULT -> ANSWER ; status 1 when input ended (Ctrl+D / closed stdin)
+ask() {
+    local line=''
+    if [[ -n $2 ]]; then printf '%s [%s]: ' "$1" "$2"; else printf '%s: ' "$1"; fi
+    if ! IFS= read -r line; then
+        if [[ -z $line ]]; then printf '\n'; return 1; fi
+    fi
+    trim "$line"
+    if [[ -z $REPLY ]]; then ANSWER=$2; else ANSWER=$REPLY; fi
+}
+
+# choose TITLE DEFAULT(1-based) OPTION... -> CHOICE (0-based) ; status 1 when input ended
+choose() {
+    local title=$1 def=$2 i
+    shift 2
+    printf '%s\n' "$title"
+    for (( i = 1; i <= $#; i++ )); do printf '  %d) %s\n' "$i" "${!i}"; done
+    while :; do
+        ask "Choose" "$def" || return 1
+        if [[ $ANSWER =~ ^[0-9]+$ ]] && (( ${#ANSWER} < 9 && 10#$ANSWER >= 1 && 10#$ANSWER <= $# )); then
+            CHOICE=$(( 10#$ANSWER - 1 )); return 0
+        fi
+        printf '  Enter a number from 1 to %d.\n' "$#"
+    done
+}
+
+# run_setup : 6-step setup that edits the C_* config. Status 1 = cancelled (input ended).
+# Sets SETUP_SAVE=1 when the user chose to save.
+run_setup() {
+    local head def idx name mode i j raw bad known p is_auto=0
+    local -a labels parts labels_text stops one tmp
+    cfg_snapshot
+    SETUP_SAVE=0
+    paint "ROEZFETCH setup" 80 220 240 1; head=$REPLY
+    while :; do
+        cfg_restore
+        printf '\n%s  (Ctrl+D to cancel)\n\n' "$head"
+
+        # 1. username
+        while :; do
+            ask "1/6 Username (shown as ASCII art)" "$C_USERNAME" || return 1
+            if (( ${#ANSWER} <= MAX_USERNAME )); then
+                if [[ -n $ANSWER ]]; then C_USERNAME=$ANSWER; fi
+                break
+            fi
+            printf '  Max %d characters.\n' "$MAX_USERNAME"
+        done
+
+        # 2. color mode
+        printf '\n'
+        def=1; if [[ $C_COLOR_MODE == gradient ]]; then def=2; fi
+        choose "2/6 Color mode" "$def" "Solid color" "Gradient" || return 1
+        mode=$CHOICE
+        if (( mode == 0 )); then C_COLOR_MODE=solid; else C_COLOR_MODE=gradient; fi
+
+        # 3. colors
+        printf '\n'
+        if (( mode == 0 )); then
+            labels=(); def=4
+            for i in "${!SOLID_COLORS[@]}"; do
+                name=${SOLID_COLORS[i]}
+                read -r PC_R PC_G PC_B <<<"${NAMED[$name]}"
+                paint "${name^}" "$PC_R" "$PC_G" "$PC_B" 0; labels+=("$REPLY")
+                if [[ $name == "$C_SOLID" ]]; then def=$(( i + 1 )); fi
+            done
+            choose "3/6 Solid color" "$def" "${labels[@]}" || return 1
+            C_SOLID=${SOLID_COLORS[CHOICE]}
+        else
+            labels=()
+            for i in "${!GRADIENT_PRESET_NAMES[@]}"; do
+                read -ra stops <<<"${GRADIENT_PRESET_STOPS[i]}"
+                build_scheme gradient cyan "${stops[@]}"
+                one=("${GRADIENT_PRESET_NAMES[i]}"); colorize_array tmp one; labels+=("${tmp[0]}")
+            done
+            labels+=("Custom (your own colors)")
+            choose "3/6 Gradient" 1 "${labels[@]}" || return 1
+            idx=$CHOICE
+            if (( idx < ${#GRADIENT_PRESET_NAMES[@]} )); then
+                read -ra C_GRADIENT <<<"${GRADIENT_PRESET_STOPS[idx]}"
+            else
+                while :; do
+                    j=''; for p in "${C_GRADIENT[@]}"; do if [[ -n $j ]]; then j+=', '; fi; j+=$p; done
+                    ask "  Colors, comma separated (names or #hex, at least 2)" "$j" || return 1
+                    raw=$ANSWER; parts=(); bad=''
+                    IFS=, read -ra labels_text <<<"$raw"
+                    for p in "${labels_text[@]}"; do
+                        trim "$p"
+                        if [[ -n $REPLY ]]; then
+                            parts+=("$REPLY")
+                            if ! is_valid_color "$REPLY"; then if [[ -n $bad ]]; then bad+=', '; fi; bad+=$REPLY; fi
+                        fi
+                    done
+                    if (( ${#parts[@]} >= 2 )) && [[ -z $bad ]]; then
+                        C_GRADIENT=(); for p in "${parts[@]}"; do C_GRADIENT+=("${p,,}"); done
+                        break
+                    fi
+                    known=''; for p in "${NAMED_ORDER[@]}"; do if [[ -n $known ]]; then known+=', '; fi; known+=$p; done
+                    if [[ -z $bad ]]; then bad="need at least 2 colors"; fi
+                    printf '  Invalid: %s. Known names: %s\n' "$bad" "$known"
+                done
+            fi
+        fi
+
+        # 4. greeting
+        printf '\n'
+        is_auto=0
+        if [[ ${C_GREETING,,} == auto ]]; then is_auto=1; fi
+        def=2; if (( is_auto )); then def=1; fi
+        choose "4/6 Greeting" "$def" "Automatic (time-based)" "Custom text" || return 1
+        if (( CHOICE == 0 )); then
+            C_GREETING=auto
+        else
+            if (( is_auto )); then def='Welcome back, {username}!'; else def=$C_GREETING; fi
+            ask "  Greeting ({username} and {greeting} are replaced)" "$def" || return 1
+            C_GREETING=$ANSWER
+        fi
+
+        # 5. layout
+        printf '\n'
+        labels=(); def=1
+        for i in "${!LAYOUTS[@]}"; do
+            printf -v name '%-8s - %s' "${LAYOUTS[i]}" "${LAYOUT_HELP[i]}"; labels+=("$name")
+            if [[ ${LAYOUTS[i]} == "$C_LAYOUT" ]]; then def=$(( i + 1 )); fi
+        done
+        choose "5/6 Dashboard layout" "$def" "${labels[@]}" || return 1
+        C_LAYOUT=${LAYOUTS[CHOICE]}
+
+        # 6. preview + save
+        printf '\n6/6 Preview\n\n'
+        build_dashboard live
+        printf '%s\n' "${DASH_LINES[@]}"
+        printf '\n'
+        ask "Save this configuration? [y]es / [n]o (use once) / [r]estart" "y" || return 1
+        raw=${ANSWER,,}
+        if [[ $raw == r* ]]; then cfg_snapshot; continue; fi
+        if [[ $raw == y* ]]; then SETUP_SAVE=1; fi
+        return 0
+    done
+}
+
+# ============================================================ command line
+read -r -d '' ROEZ_HELP <<'ROEZ_HELP_END'
+ROEZFETCH - personalized terminal identity & system dashboard
+
+USAGE:
+    roezfetch [OPTIONS]
+
+OPTIONS:
+        --setup          Run the interactive setup again
+        --config <PATH>  Use a different config file
+        --no-color       Disable colors
+        --width <N>      Force the terminal width
+    -V, --version        Print version
+    -h, --help           Print this help
+
+The config lives in ~/.config/roezfetch/config.json (or $XDG_CONFIG_HOME).
+ROEZ_HELP_END
+ROEZ_HELP=${ROEZ_HELP%$'\n'}
+
+parse_width() {
+    if [[ $1 =~ ^[0-9]{1,9}$ ]] && (( 10#$1 > 0 )); then ARG_WIDTH=$(( 10#$1 )); return 0; fi
+    ARG_ERR="invalid width '$1'"
+    return 1
+}
+
+# parse_args ARG... -> ARG_* globals ; status 1 + ARG_ERR on bad input
+parse_args() {
+    ARG_SETUP=0; ARG_CONFIG=''; ARG_NOCOLOR=0; ARG_WIDTH=''; ARG_HELP=0; ARG_VERSION=0; ARG_ERR=''
+    local a
+    while (( $# > 0 )); do
+        a=$1
+        case $a in
+            --setup) ARG_SETUP=1;;
+            --no-color) ARG_NOCOLOR=1;;
+            --version|-V) ARG_VERSION=1;;
+            --help|-h) ARG_HELP=1;;
+            --config)
+                shift
+                if (( $# == 0 )) || [[ -z $1 ]]; then ARG_ERR='--config needs a path'; return 1; fi
+                ARG_CONFIG=$1;;
+            --width)
+                shift
+                if (( $# == 0 )); then ARG_ERR='--width needs a number'; return 1; fi
+                parse_width "$1" || return 1;;
+            --config=*)
+                ARG_CONFIG=${a#--config=}
+                if [[ -z $ARG_CONFIG ]]; then ARG_ERR='--config needs a path'; return 1; fi;;
+            --width=*) parse_width "${a#--width=}" || return 1;;
+            *) ARG_ERR="unknown option '$a'"; return 1;;
+        esac
+        shift
+    done
+    return 0
+}
+
+# terminal_width -> ENV_COLS
+terminal_width() {
+    local sz rows cols
+    if [[ -n $ARG_WIDTH ]]; then ENV_COLS=$ARG_WIDTH; return 0; fi
+    if [[ ${COLUMNS-} =~ ^[0-9]{1,9}$ ]] && (( 10#$COLUMNS > 0 )); then ENV_COLS=$(( 10#$COLUMNS )); return 0; fi
+    if [[ -t 1 ]]; then
+        if sz=$(stty size 2>/dev/null </dev/tty); then
+            read -r rows cols <<<"$sz"
+            if [[ ${cols-} =~ ^[0-9]{1,9}$ ]] && (( 10#$cols > 0 )); then ENV_COLS=$(( 10#$cols )); return 0; fi
+        fi
+    fi
+    ENV_COLS=80
+}
+
+main() {
+    set -u
+    trap 'printf "\n" >&2; exit 130' INT
+    local path first_run=0 is_tty=0 note
+
+    if ! parse_args "$@"; then
+        printf 'roezfetch: %s\n' "$ARG_ERR" >&2
+        printf "Try 'roezfetch --help'.\n" >&2
+        return 2
+    fi
+    if (( ARG_HELP )); then printf '%s\n' "$ROEZ_HELP"; return 0; fi
+    if (( ARG_VERSION )); then printf 'ROEZFETCH %s\n' "$ROEZ_VERSION"; return 0; fi
+
+    detect_unicode
+    [[ -t 1 ]] && is_tty=1
+    if (( ARG_NOCOLOR )); then ENV_SUPPORT=none; else detect_support_with "$is_tty"; ENV_SUPPORT=$COLOR_SUPPORT; fi
+    terminal_width
+    local_hour; ENV_HOUR=$REPLY
+
+    if [[ -n $ARG_CONFIG ]]; then path=$ARG_CONFIG; else config_default_path; path=$REPLY; fi
+    if [[ $path == */* ]]; then ENV_LIBDIR=${path%/*}/library; else ENV_LIBDIR=library; fi
+
+    local -a notes=()
+    load_config "$path"
+    notes+=("${CFG_WARN[@]}")
+    if [[ ! -f $path ]]; then first_run=1; fi
+
+    if (( ARG_SETUP || first_run )); then
+        if [[ -t 0 && -t 1 ]]; then
+            if run_setup; then
+                if (( SETUP_SAVE )); then
+                    if save_config "$path"; then printf 'Saved to %s\n\n' "$path"
+                    else printf 'Could not save configuration to %s\n\n' "$path" >&2; fi
+                else
+                    printf '\n'
+                fi
+            else
+                printf 'Setup cancelled; using defaults for this run.\n\n' >&2
+                config_defaults
+            fi
+        elif (( first_run )); then
+            notes+=("No config found and no interactive terminal: using defaults (run \`roezfetch --setup\` to create one).")
+        else
+            notes+=("--setup needs an interactive terminal.")
+        fi
+    fi
+
+    build_dashboard live
+    notes+=("${DASH_NOTES[@]}")
+    for note in "${notes[@]}"; do
+        dim "roezfetch: $note"; printf '%s\n' "$REPLY" >&2
+    done
+    printf '%s\n' "${DASH_LINES[@]}"
+    return 0
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+    exit $?
+fi
